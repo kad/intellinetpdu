@@ -1,0 +1,71 @@
+[Unit]
+Description=Intellinet PDU metrics exporter
+Documentation=man:systemd.exec(5)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/intellinetpdu export --listen 127.0.0.1:16368
+EnvironmentFile=/etc/intellinetpdu/export.env
+Restart=on-failure
+RestartSec=10
+# Exit status 2 is a configuration error.
+RestartPreventExitStatus=2
+
+# Optional collector token. Create the file as root, mode 0600, then uncomment:
+#LoadCredential=otlp-token:/etc/intellinetpdu/otlp-token
+#Environment=INTELLINETPDU_OTLP_TOKEN_FILE=%d/otlp-token
+
+# For several PDUs, add `--config /etc/intellinetpdu/pdus.toml` to ExecStart and
+# load each password_file named there:
+#LoadCredential=rack2-password:/etc/intellinetpdu/rack2-password
+
+# Sandbox. The exporter needs no privileges, no devices and no writable files.
+DynamicUser=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+RemoveIPC=yes
+UMask=0077
+MemoryMax=128M
+# One thread per PDU and per open HTTP connection; raise it for many PDUs.
+TasksMax=64
+SocketBindDeny=any
+SocketBindAllow=tcp:16368
+
+# To also restrict who it can talk to, uncomment and list EVERY address below.
+# This filters incoming traffic too, so include:
+#   - each PDU
+#   - the collector, or the HTTP(S) proxy in front of it
+#   - your DNS servers, including 127.0.0.53 if systemd-resolved is used
+#   - clients of /metrics and /health, including localhost
+#IPAddressDeny=any
+#IPAddressAllow=localhost
+#IPAddressAllow=192.0.2.0/24
+
+[Install]
+WantedBy=multi-user.target

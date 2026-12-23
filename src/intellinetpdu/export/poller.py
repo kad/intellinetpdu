@@ -1,0 +1,156 @@
+"""Poll one PDU: read it, remember the result, push it."""
+
+import logging
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+
+from ..client import PDU
+from ..errors import AuthenticationError, PDUError
+from ..models import Status
+from .config import OtlpSettings, Target
+from .detail import cause_chain, frames
+from .identity import Identity, read_identity, resource_attributes
+from .metrics import Point, build_points
+from .otlp import PushError, encode, send
+
+log = logging.getLogger("intellinetpdu")
+
+PDU_TIMEOUT = 10.0
+IDENTITY_REFRESH = 3600.0
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    resource: dict[str, object]
+    points: list[Point]
+    push_ok: bool | None  # None: not pushing, or no push finished yet
+    read_error: str | None
+    push_error: str | None
+    finished: float  # on the poller's clock
+
+    @property
+    def read_ok(self) -> bool:
+        return self.read_error is None
+
+
+class Poller:
+    def __init__(
+        self,
+        target: Target,
+        otlp: OtlpSettings | None,
+        interval: float,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self.name = target.name
+        self.snapshot: Snapshot | None = None  # replaced whole, so safe to read from any thread
+        self._target = target
+        self._otlp = otlp
+        self._interval = interval
+        self._clock = clock
+        self._pdu = PDU(target.url, target.username, target.password, timeout=PDU_TIMEOUT)
+        self._created = clock()
+        self._start_ns = time.time_ns()
+        self._identity: Identity | None = None
+        self._identity_read: float | None = None
+        self._last_success: float | None = None
+        self._working: dict[str, bool] = {}
+
+    def _report(self, what: str, error: str | None, detail: str = "") -> None:
+        """Warn when something starts failing and say when it recovers. Debug logs every failure."""
+        was_working = self._working.get(what, True)
+        if error:
+            log.debug("%s: %s failed: %s", self.name, what, detail or error)
+        if error and was_working:
+            log.warning("%s: %s failed: %s", self.name, what, error)
+        elif not error and not was_working:
+            log.info("%s: %s works again", self.name, what)
+        self._working[what] = not error
+
+    def _refresh_identity(self) -> None:
+        if not self._target.has_credentials:
+            return
+        now = self._clock()
+        if self._identity_read is not None and now - self._identity_read < IDENTITY_REFRESH:
+            return
+        try:
+            self._identity = read_identity(self._pdu)
+        except PDUError as error:
+            self._report("reading identity", type(error).__name__, cause_chain(error))
+            return
+        self._identity_read = now
+        self._report("reading identity", None)
+
+    def _authorization(self, status: Status | None, refused: bool) -> str | None:
+        """What to report about the password: "ok", "failed", "none" or nothing."""
+        if refused:
+            return "failed"
+        if status is None:
+            return None  # unreachable: whatever was known may be stale
+        if not self._target.has_credentials:
+            return "none"
+        accepted = self._pdu.password_accepted
+        if accepted is None:
+            return None
+        return "ok" if accepted else "failed"
+
+    def poll_once(self) -> bool:
+        """Read and push once. True if both worked."""
+        status, read_error, read_detail, refused = None, None, "", False
+        started = time.monotonic()
+        try:
+            status = self._pdu.get_status()
+            log.debug("%s: read status in %.2f s", self.name, time.monotonic() - started)
+        except PDUError as error:
+            read_error = type(error).__name__
+            read_detail = cause_chain(error)
+            refused = isinstance(error, AuthenticationError)
+        self._report("reading", read_error, read_detail)
+        if status is not None:
+            self._last_success = time.time()
+            self._refresh_identity()
+
+        resource = resource_attributes(self._target, self._identity, self._otlp)
+        limits = self._identity.limits if self._identity else None
+        authorization = self._authorization(status, refused)
+        points = build_points(self.name, status, self._last_success, limits, authorization)
+        previous = self.snapshot
+        self.snapshot = Snapshot(
+            resource=resource,
+            points=points,
+            push_ok=previous.push_ok if previous else None,
+            read_error=read_error,
+            push_error=previous.push_error if previous else None,
+            finished=self._clock(),
+        )
+        if self._otlp is None:
+            return status is not None
+
+        push_error, push_detail = None, ""
+        try:
+            send(self._otlp, encode(resource, points, time.time_ns(), self._start_ns))
+            log.debug("%s: pushed %d points", self.name, len(points))
+        except PushError as error:
+            push_error, push_detail = str(error), error.detail
+        self._report("pushing", push_error, push_detail)
+        self.snapshot = replace(self.snapshot, push_ok=push_error is None, push_error=push_error)
+        return status is not None and push_error is None
+
+    def run(self, stop: threading.Event) -> None:
+        while not stop.is_set():
+            started = time.monotonic()
+            try:
+                self.poll_once()
+            except Exception as error:  # a bug must not silently end monitoring
+                log.error("%s: poll failed unexpectedly: %s", self.name, type(error).__name__)
+                log.debug("%s: %s\n%s", self.name, cause_chain(error), frames(error))
+            stop.wait(max(0.0, self._interval - (time.monotonic() - started)))
+
+    def stalled(self, now: float) -> bool:
+        """True if no poll has finished for far longer than it should take."""
+        finished = self.snapshot.finished if self.snapshot else self._created
+        allowed = 3 * self._interval + 4 * PDU_TIMEOUT
+        if self._otlp:
+            allowed += self._otlp.timeout
+        return now - finished > allowed

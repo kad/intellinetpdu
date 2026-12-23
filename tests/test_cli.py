@@ -10,14 +10,7 @@ from conftest import PASSWORD, USERNAME, WRONG_PASSWORD
 
 from intellinetpdu.cli import main, read_env_file
 
-
-@pytest.fixture(autouse=True)
-def environment(fake_pdu, monkeypatch, tmp_path):
-    # Away from the checkout, so a developer's own .env can never point tests at a real PDU.
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("INTELLINETPDU_URL", fake_pdu.url)
-    monkeypatch.setenv("INTELLINETPDU_USERNAME", USERNAME)
-    monkeypatch.setenv("INTELLINETPDU_PASSWORD", PASSWORD)
+pytestmark = pytest.mark.usefixtures("cli_environment")
 
 
 def test_sensors(capsys):

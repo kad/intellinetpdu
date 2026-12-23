@@ -1,0 +1,40 @@
+# Example. Edit examples/pdus.toml, then:
+#   OTEL_EXPORTER_OTLP_ENDPOINT=https://collector.example.com:4318 docker compose up -d
+# To try it with a throwaway collector that prints what it receives:
+#   OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318 docker compose --profile collector up
+services:
+  exporter:
+    build: .
+    image: intellinetpdu:local
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      # If the collector is behind a proxy. List your PDUs in NO_PROXY.
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-}
+      # INTELLINETPDU_OTLP_TOKEN_FILE: /run/secrets/otlp_token
+    volumes:
+      - ./examples/pdus.toml:/etc/intellinetpdu/pdus.toml:ro,z
+    ports:
+      - "127.0.0.1:16368:16368" # /metrics and /health have no authentication
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    # Secrets keep the host file's permissions, so UID 10001 must be able to read it.
+    # secrets:
+    #   - otlp_token
+    #   - rack2_password   # password_file = "/run/secrets/rack2_password"
+
+  collector:
+    image: docker.io/otel/opentelemetry-collector:0.167.0@sha256:5aa3a4501ec3748a48ec7bc1558ce8803d8250f3f859cd8fbc789f3f771dac83
+    profiles: [collector]
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./examples/otel-collector.yaml:/etc/otelcol/config.yaml:ro,z
+
+# secrets:
+#   otlp_token:
+#     file: ./examples/secrets/otlp_token
+#   rack2_password:
+#     file: ./examples/secrets/rack2_password

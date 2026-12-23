@@ -1,0 +1,9 @@
+# Allow only what the build needs, so no .env or secret can end up in an image.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!src/
+!src/**
+**/__pycache__

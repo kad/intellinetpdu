@@ -18,6 +18,7 @@ export INTELLINETPDU_URL=http://localhost:8100
 export INTELLINETPDU_USERNAME='<YOUR_USERNAME>'
 export INTELLINETPDU_PASSWORD='<YOUR_PASSWORD>'
 
+intellinetpdu info           # everything: readings, outlets, limits, device and network
 intellinetpdu status         # sensors and outlet states
 intellinetpdu sensors        # current, temperature, humidity, alarm state
 intellinetpdu outlets        # state and name of every outlet
@@ -53,18 +54,204 @@ This means the directory you are in can decide which PDU gets switched, and a
 Lines are `KEY=VALUE`; blank lines, `#` comment lines, a leading `export` and
 surrounding quotes are accepted. `.env` files are ignored by git.
 
+## Exporting metrics
+
+`intellinetpdu export` sends readings to an OpenTelemetry collector over
+OTLP/HTTP (JSON).
+
+```sh
+export OTEL_EXPORTER_OTLP_ENDPOINT=https://collector.example.com:4318
+intellinetpdu export --once          # one reading, for cron or a timer
+```
+
+`--once` exits 0 only if every PDU was read and every push was accepted. It handles
+at most 32 PDUs; use the continuous mode for more.
+
+Without `--once` it keeps running until SIGTERM or SIGINT, reading every
+`--interval` seconds (default 30, minimum 5):
+
+```sh
+intellinetpdu export                            # push continuously
+intellinetpdu export --listen 127.0.0.1:16368    # also serve /metrics and /health
+```
+
+`--listen` also works without a collector, for Prometheus-style scraping.
+
+Logs go to stderr. By default a failure is logged once when it starts and again
+when it ends, with only the kind of error (`Timeout`, `HTTP 401`). To see why a
+read or push fails, or to confirm that they succeed, add `-v` (or set
+`INTELLINETPDU_LOG_LEVEL=debug`). That logs every read and push, every repeated
+failure with its cause (for example `ConnectionError > ... > gaierror[EAI_NONAME]`),
+the collector's host and port, and a summary of its reply (media type, size and
+whether it rejected points), not the reply itself. Passwords, tokens and URL
+paths are never logged. A warning from the collector (`errorMessage`) is shown
+with any configured secret removed.
+
+- `/metrics` returns the latest readings in the Prometheus text format. A scrape
+  never contacts the PDU. It answers 503 until the first read has finished.
+- `/health` answers 200 as long as the exporter keeps polling, and 503 if a poll
+  loop has stalled. An unreachable PDU or collector does not make it fail,
+  because a restart would not help; watch `intellinetpdu_up` for that. The JSON
+  body shows the last read and push results.
+
+Neither endpoint has authentication or TLS. Listen on `127.0.0.1` unless the
+network is trusted.
+
+It needs no PDU password. If you give one (`INTELLINETPDU_USERNAME` and
+`INTELLINETPDU_PASSWORD`, or per PDU in the config file), it is used to read the
+PDU's MAC address, firmware, model, location and configured limits. Readings are
+still fetched without it, unless the PDU refuses.
+
+### Several PDUs
+
+`--config pdus.toml` replaces `INTELLINETPDU_URL`:
+
+```toml
+[[pdu]]
+name = "rack1"
+url = "http://pdu1.example.com"
+
+[[pdu]]
+name = "rack2"
+url = "http://pdu2.example.com"
+username = "monitor"
+password_file = "rack2-password"   # next to this file, or in $CREDENTIALS_DIRECTORY
+host_id = "asset-42"               # optional, instead of the MAC
+```
+
+`name` may hold letters, digits, `_`, `.` and `-`.
+
+### Collector settings
+
+| Variable | Meaning |
+| --- | --- |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | base URL; `/v1/metrics` is appended |
+| `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | full URL, used as is |
+| `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_METRICS_HEADERS` | `key=value,...` |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | milliseconds, default 10000 |
+| `INTELLINETPDU_OTLP_TOKEN_FILE` | file holding a token, sent as `Authorization: Bearer` |
+| `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` | added to the resource |
+
+The token is only read from a file, so it never shows in the process list. TLS
+certificates are checked against the bundle `requests` uses;
+`REQUESTS_CA_BUNDLE` overrides it. A failed push is logged and dropped.
+
+**Proxies:** the usual `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` variables are
+honoured (set them in the environment, not in `.env`). They also apply to the
+requests to the PDU, so set only `HTTPS_PROXY`, or list your PDUs in `NO_PROXY`,
+to keep PDU traffic, and any PDU password, away from the proxy.
+
+### Metrics
+
+| Name | Unit | Attributes | Value |
+| --- | --- | --- | --- |
+| `hw.host.ambient_temperature` | `Cel` | | temperature |
+| `hw.status` | `1` | `hw.type=enclosure`, `hw.state=ok/degraded/failed` | 1 for the current state |
+| `intellinetpdu.current` | `A` | | total load |
+| `intellinetpdu.relative_humidity` | `1` | | 0 to 1 |
+| `intellinetpdu.outlet.on` | `{state}` | `intellinetpdu.outlet=1..8` | 1 on, 0 off |
+| `intellinetpdu.alarm` | `{state}` | `intellinetpdu.alarm.type` | 1 for the current alarm |
+| `intellinetpdu.up` | `{state}` | | 1 if the last read worked |
+| `intellinetpdu.authorization` | `{state}` | `intellinetpdu.authorization.state=ok/failed/none` | 1 for the current state |
+| `intellinetpdu.last_success.time` | `s` | | time of the last good read |
+
+With the PDU password, the limits configured on the device are exported too:
+
+| Name | Unit | `hw.limit_type` |
+| --- | --- | --- |
+| `hw.temperature.limit` | `Cel` | `low.degraded`, `high.degraded` |
+| `hw.voltage.limit` | `V` | `high.degraded`, `high.critical` |
+| `intellinetpdu.current.limit` | `A` | `high.degraded`, `high.critical` |
+| `intellinetpdu.relative_humidity.limit` | `1` | `high.degraded` |
+
+They are read at start and then hourly. The voltage limits have no reading to
+compare with, because the device reports no live voltage.
+
+`intellinetpdu.authorization` is `failed` when the PDU rejects the password,
+`none` when no password is configured, and absent while the PDU cannot be read.
+A wrong password is retried every interval. An accepted one is re-checked hourly,
+so a password changed on the PDU can take that long to show as `failed`.
+
+Every point carries `hw.id`, the PDU's name. A reading that is missing, or whose
+read failed, is left out rather than repeated. The `hw.*` names follow the
+OpenTelemetry hardware conventions, which are still in development.
+
+### Resource attributes
+
+Each PDU is its own resource, and `host.*` describes the PDU.
+
+| Always | With the PDU password |
+| --- | --- |
+| `service.name`, `service.instance.id`, `service.version` | `host.id` (the MAC, unless `host_id` is set) |
+| `host.name` (the PDU's name) | `host.mac`, `host.ip`, `host.type` |
+| `server.address`, `server.port` | `hw.firmware_version` |
+| `hw.vendor` | `intellinetpdu.location` |
+
+If your collector runs the `resourcedetection` processor, check that it does not
+overwrite `host.*` with the collector's own machine (`override: false`).
+
+### Running under systemd
+
+`contrib/systemd/` has a long-running service, and a oneshot service with a
+timer as the alternative. Both run as a throwaway unprivileged user in a tight
+sandbox. They need Python 3.12+ as `python3`.
+
+Each release has `intellinetpdu-<version>-linux-systemd.tar.gz` with the
+executable, the units, example settings and [install, upgrade and uninstall
+steps](contrib/systemd/INSTALL.md). Unpack it and follow `INSTALL.md`. From a
+checkout, `make systemd-tarball` builds the same file in `dist/`.
+
+`make verify-units` checks the units and their `systemd-analyze security` score.
+
+Both services score 1.1 ("OK", lower is better). The exporter has been run under
+the sandbox as a user unit, which cannot apply `ProtectHome`, `DynamicUser` or
+`SocketBindDeny` in the same way. It has not been run as a system service. After
+installing, check that it still reaches PDUs and collectors over IPv6 if you use
+it, since `SocketBindDeny=any` is untested there.
+
+With a PDU password set, `/metrics` also shows the PDU's MAC and IP address and
+location (`intellinetpdu_info`).
+
+## Container
+
+```sh
+make image                    # or: make image CONTAINER=podman
+```
+
+The image runs as UID 10001 and by default does
+`export --config /etc/intellinetpdu/pdus.toml --listen 0.0.0.0:16368`. It is
+`healthy` while `/health` answers 200; if you change the port, change the health
+check too.
+
+`compose.yaml` is a locked-down example. Edit `examples/pdus.toml`, then:
+
+```sh
+OTEL_EXPORTER_OTLP_ENDPOINT=https://collector.example.com:4318 docker compose up -d
+# or try it with a collector that just prints what it receives
+OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318 docker compose --profile collector up
+```
+
+For a collector token or PDU passwords, uncomment the secrets in `compose.yaml`
+and put the files in `examples/secrets/` (ignored by git). File secrets keep
+their host permissions, so UID 10001 must be able to read them, for example
+mode 0444 inside a directory only you can enter.
+
+On SELinux systems, `compose.yaml` labels the two example files it mounts as
+shared container content (`:z`). Secret files are not labelled for you; run
+`chcon -t container_file_t examples/secrets/*` once.
+
 ## Standalone executable
 
 ```sh
-make zipapp   # writes dist/intellinetpdu.pyz
+make zipapp   # writes dist/intellinetpdu-<version>.pyz
 ```
 
 This is a [zipapp](https://docs.python.org/3/library/zipapp.html): one executable
 file containing the CLI and its dependencies. Copy it anywhere that has Python
-3.10 or newer as `python3`; nothing needs to be installed.
+3.12 or newer as `python3`; nothing needs to be installed.
 
 ```sh
-./intellinetpdu.pyz sensors
+./intellinetpdu-<version>.pyz sensors
 ```
 
 It takes the same commands and environment variables as above.
@@ -124,6 +311,15 @@ only against the fake PDU.
 - The device shows voltage thresholds but no live voltage reading.
 - Outlet names are the only setting that can be changed, not delays, thresholds,
   users or network.
+
+## Releasing
+
+1. Set `version` in `pyproject.toml`, run `uv lock`, and commit.
+2. Tag that commit `v<version>` and push the tag.
+
+The release workflow checks that the tag matches the version, runs CI, creates a
+GitHub release with the wheel, sdist, zipapp, systemd bundle and `SHA256SUMS`,
+and pushes a `linux/amd64` image to `ghcr.io/<owner>/<repository>`.
 
 ## Development
 

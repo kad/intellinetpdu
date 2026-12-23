@@ -6,18 +6,12 @@ from conftest import PASSWORD, USERNAME, WRONG_PASSWORD
 from intellinetpdu import PDU, AuthenticationError, PDUResponseError
 from intellinetpdu.cli import main
 
+pytestmark = pytest.mark.usefixtures("cli_environment")
+
 
 @pytest.fixture
 def pdu(fake_pdu):
     return PDU(fake_pdu.url, USERNAME, PASSWORD)
-
-
-@pytest.fixture(autouse=True)
-def environment(fake_pdu, monkeypatch, tmp_path):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("INTELLINETPDU_URL", fake_pdu.url)
-    monkeypatch.setenv("INTELLINETPDU_USERNAME", USERNAME)
-    monkeypatch.setenv("INTELLINETPDU_PASSWORD", PASSWORD)
 
 
 def test_rename_changes_only_that_name(pdu):

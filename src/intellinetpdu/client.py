@@ -3,6 +3,7 @@
 import requests
 
 from . import parsing
+from ._auth import no_auth
 from .errors import AuthenticationError, PDUConnectionError, PDUResponseError
 from .models import NetworkConfig, Outlet, Status, SystemInfo, Thresholds
 
@@ -26,11 +27,14 @@ class PDU:
         timeout: float = 10.0,
     ):
         """The username and password may be left out if you only call get_status()."""
+        #: Whether the PDU took the password the last time it was sent. None if never sent.
+        self.password_accepted: bool | None = None
         self._url = url.rstrip("/")
         self._timeout = timeout
         self._session = requests.Session()
-        if username is not None and password is not None:
-            self._session.auth = (username, password)
+        self._has_credentials = username is not None and password is not None
+        self._session.auth = (username, password) if self._has_credentials else no_auth
+        self._status_needs_password = False
 
     def __enter__(self) -> "PDU":
         return self
@@ -44,11 +48,20 @@ class PDU:
     # Reading
 
     def get_status(self) -> Status:
+        # The PDU normally serves status.xml to anyone, so the password is only sent if refused.
+        if not self._status_needs_password:
+            try:
+                return parsing.parse_status(self._get("status.xml", auth=no_auth))
+            except AuthenticationError:
+                if not self._has_credentials:
+                    raise
+                self._status_needs_password = True
         return parsing.parse_status(self._get("status.xml"))
 
-    def get_outlets(self) -> list[Outlet]:
+    def get_outlets(self, status: Status | None = None) -> list[Outlet]:
+        """Pass a `status` you have already read to avoid fetching it again."""
         page = self._get("config_PDU.htm")
-        return parsing.parse_outlets(page, self.get_status().outlets)
+        return parsing.parse_outlets(page, (status or self.get_status()).outlets)
 
     def get_thresholds(self) -> Thresholds:
         return parsing.parse_thresholds(self._get("config_threshold.htm"))
@@ -97,8 +110,8 @@ class PDU:
         params |= {"op": op, "submit": "Anwenden"}
         self._get("control_outlet.htm", params)
 
-    def _get(self, page: str, params: dict[str, object] | None = None) -> str:
-        response = self._request("GET", page, params=params)
+    def _get(self, page: str, params: dict[str, object] | None = None, **kwargs) -> str:
+        response = self._request("GET", page, params=params, **kwargs)
         # The device declares gb2312/gbk in its pages but not in the HTTP headers.
         return response.content.decode("gbk", errors="replace")
 
@@ -122,6 +135,11 @@ class PDU:
         except requests.RequestException as error:
             raise PDUConnectionError(f"request for {page} failed: {error}") from error
 
+        if self._has_credentials and kwargs.get("auth") is not no_auth:
+            if response.status_code == 401:
+                self.password_accepted = False
+            elif response.status_code in accept:
+                self.password_accepted = True
         if response.status_code == 401:
             raise AuthenticationError("the PDU rejected the username or password")
         if response.status_code not in accept:
