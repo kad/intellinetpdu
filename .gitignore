@@ -225,4 +225,5 @@ __marimo__/
 # Project
 *.py[cod]
 .venv/
+examples/secrets/
 *.env

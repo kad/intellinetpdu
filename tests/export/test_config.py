@@ -1,0 +1,204 @@
+"""Which PDUs to watch and where to send their readings."""
+
+import logging
+import secrets
+
+import pytest
+
+from intellinetpdu.export.config import (
+    ConfigError,
+    load_targets,
+    otlp_settings,
+    single_target,
+)
+
+SECRET = secrets.token_hex(8)
+
+TWO_PDUS = """
+[[pdu]]
+name = "rack1"
+url = "http://pdu1.example.com"
+
+[[pdu]]
+name = "rack2"
+url = "http://pdu2.example.com"
+username = "monitor"
+password_file = "rack2-password"
+host_id = "asset-42"
+"""
+
+ONE = '[[pdu]]\nname = "a"\nurl = "http://a.example.com"\n'
+
+
+@pytest.fixture
+def config(tmp_path):
+    def write(text):
+        (tmp_path / "rack2-password").write_text(SECRET + "\n")
+        (tmp_path / "empty").write_text("\n")
+        path = tmp_path / "pdus.toml"
+        path.write_text(text)
+        return str(path)
+
+    return write
+
+
+def test_loads_two_targets(config):
+    first, second = load_targets(config(TWO_PDUS), None)
+    assert (first.name, first.url, first.username, first.password) == (
+        "rack1",
+        "http://pdu1.example.com",
+        None,
+        None,
+    )
+    assert (second.username, second.password, second.host_id) == ("monitor", SECRET, "asset-42")
+
+
+def test_credentials_directory_wins(config, tmp_path):
+    credentials = tmp_path / "credentials"
+    credentials.mkdir()
+    (credentials / "rack2-password").write_text("from-credentials")
+    assert load_targets(config(TWO_PDUS), str(credentials))[1].password == "from-credentials"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "not = [ toml",
+        "",
+        "pdu = []",
+        "pdu = 3",
+        '[[pdu]]\nurl = "http://a.example.com"\n',
+        '[[pdu]]\nname = "a"\n',
+        ONE + ONE,
+        ONE.replace('"a"', '"a/b"'),
+        ONE + 'color = "red"\n',
+        ONE + 'password = "x"\n',
+        ONE + 'username = "u"\n',
+        ONE + 'username = ""\npassword_file = "rack2-password"\n',
+        ONE + 'password_file = "rack2-password"\n',
+        ONE + 'username = "u"\npassword_file = "absent"\n',
+        ONE + 'username = "u"\npassword_file = "empty"\n',
+        ONE.replace("http://a.example.com", "a.example.com"),
+        ONE.replace('"http://a.example.com"', "5"),
+        "other = 1\n" + ONE,
+    ],
+)
+def test_invalid_config(config, text):
+    with pytest.raises(ConfigError):
+        load_targets(config(text), None)
+
+
+def test_missing_config_file(tmp_path):
+    with pytest.raises(ConfigError):
+        load_targets(str(tmp_path / "absent.toml"), None)
+
+
+def test_password_not_in_repr(config):
+    assert SECRET not in repr(load_targets(config(TWO_PDUS), None))
+
+
+@pytest.mark.parametrize(
+    ("url", "name"),
+    [
+        ("http://u:p@pdu1.example.com:8100/", "pdu1.example.com:8100"),
+        ("http://pdu1.example.com", "pdu1.example.com"),
+        ("http://[::1]:8100", "[::1]:8100"),
+    ],
+)
+def test_single_target_name(url, name):
+    assert single_target(url, None, None).name == name
+
+
+@pytest.mark.parametrize("url", ["pdu1.example.com", "ftp://a.example.com", "http://a:b:c"])
+def test_single_target_bad_url(url):
+    with pytest.raises(ConfigError):
+        single_target(url, None, None)
+
+
+BASE = {"OTEL_EXPORTER_OTLP_ENDPOINT": "https://c.example.com:4318/"}
+
+
+def test_no_endpoint_is_none():
+    assert otlp_settings({}) is None
+
+
+def test_base_endpoint():
+    assert otlp_settings(BASE).url == "https://c.example.com:4318/v1/metrics"
+
+
+def test_metrics_endpoint_wins_and_is_used_as_is():
+    settings = BASE | {"OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": "https://m.example.com/custom"}
+    assert otlp_settings(settings).url == "https://m.example.com/custom"
+
+
+def test_headers():
+    assert otlp_settings(BASE | {"OTEL_EXPORTER_OTLP_HEADERS": "a=1,b=x%20y"}).headers == {
+        "a": "1",
+        "b": "x y",
+    }
+    both = BASE | {
+        "OTEL_EXPORTER_OTLP_HEADERS": "a=1",
+        "OTEL_EXPORTER_OTLP_METRICS_HEADERS": "c=3",
+    }
+    assert otlp_settings(both).headers == {"c": "3"}
+    with pytest.raises(ConfigError):
+        otlp_settings(BASE | {"OTEL_EXPORTER_OTLP_HEADERS": "nonsense"})
+
+
+def test_timeout():
+    assert otlp_settings(BASE).timeout == 10.0
+    assert otlp_settings(BASE | {"OTEL_EXPORTER_OTLP_TIMEOUT": "2500"}).timeout == 2.5
+    for bad in ("abc", "0", "-1", "nan", "inf"):
+        with pytest.raises(ConfigError):
+            otlp_settings(BASE | {"OTEL_EXPORTER_OTLP_TIMEOUT": bad})
+
+
+def token_settings(tmp_path, content):
+    path = tmp_path / "token"
+    path.write_text(content)
+    return BASE | {"INTELLINETPDU_OTLP_TOKEN_FILE": str(path)}
+
+
+def test_token_file(tmp_path):
+    settings = token_settings(tmp_path, f"  {SECRET}\n")
+    settings["OTEL_EXPORTER_OTLP_HEADERS"] = "authorization=other,a=1"
+    result = otlp_settings(settings)
+    assert result.headers == {"a": "1", "Authorization": f"Bearer {SECRET}"}
+    assert SECRET not in repr(result)
+
+
+@pytest.mark.parametrize("content", ["", " \n", f"{SECRET} two", f"{SECRET}\nmore"])
+def test_bad_token_file(tmp_path, content):
+    with pytest.raises(ConfigError) as error:
+        otlp_settings(token_settings(tmp_path, content))
+    assert SECRET not in str(error.value)
+
+
+def test_missing_token_file(tmp_path):
+    with pytest.raises(ConfigError):
+        otlp_settings(BASE | {"INTELLINETPDU_OTLP_TOKEN_FILE": str(tmp_path / "absent")})
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "warns"),
+    [
+        ("http://c.example.com", True),
+        ("http://127.0.0.1:4318", False),
+        ("http://localhost:4318", False),
+        ("https://c.example.com", False),
+    ],
+)
+def test_token_over_plain_http_warns(tmp_path, caplog, endpoint, warns):
+    settings = token_settings(tmp_path, SECRET) | {"OTEL_EXPORTER_OTLP_ENDPOINT": endpoint}
+    with caplog.at_level(logging.WARNING):
+        otlp_settings(settings)
+    assert bool(caplog.records) is warns
+    assert SECRET not in caplog.text
+
+
+def test_resource_variables():
+    attributes = {"OTEL_RESOURCE_ATTRIBUTES": "a=b,service.name=z"}
+    both = otlp_settings(BASE | attributes | {"OTEL_SERVICE_NAME": "x"})
+    assert (both.service_name, both.resource_attributes) == ("x", {"a": "b"})
+    assert otlp_settings(BASE | attributes).service_name == "z"
+    assert otlp_settings(BASE).service_name == "intellinetpdu"

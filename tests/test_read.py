@@ -115,3 +115,24 @@ def test_status_is_readable_without_credentials(fake_pdu):
 def test_protected_page_without_credentials_raises(fake_pdu):
     with pytest.raises(AuthenticationError):
         PDU(fake_pdu.url).get_outlets()
+
+
+def test_status_does_not_send_the_password(fake_pdu, pdu):
+    pdu.get_status()
+    assert fake_pdu.auth_headers == [None]
+
+
+def test_outlets_reuse_a_status_already_read(fake_pdu, pdu):
+    pdu.get_outlets(pdu.get_status())
+    assert fake_pdu.requests == ["/status.xml", "/config_PDU.htm"]
+
+
+def test_password_verdict(fake_pdu, pdu):
+    pdu.get_status()
+    assert pdu.password_accepted is None  # nothing sent yet
+    pdu.get_thresholds()
+    assert pdu.password_accepted is True
+    refused = PDU(fake_pdu.url, USERNAME, WRONG_PASSWORD)
+    with pytest.raises(AuthenticationError):
+        refused.get_thresholds()
+    assert refused.password_accepted is False

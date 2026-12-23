@@ -1,0 +1,10 @@
+[[pdu]]
+name = "rack1"
+url = "http://pdu1.example.com"
+
+[[pdu]]
+name = "rack2"
+url = "http://pdu2.example.com"
+# Optional, adds the PDU's MAC, model and firmware to the data.
+# username = "monitor"
+# password_file = "/run/secrets/rack2_password"

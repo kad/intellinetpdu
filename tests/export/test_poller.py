@@ -1,0 +1,295 @@
+"""One PDU's poll loop."""
+
+import logging
+import threading
+import time
+
+import pytest
+from conftest import PASSWORD, USERNAME, WRONG_PASSWORD, wait_for
+
+from intellinetpdu.export.config import OtlpSettings, Target
+from intellinetpdu.export.poller import Poller
+
+
+def otlp(url, timeout=5.0):
+    return OtlpSettings(f"{url}/v1/metrics", {}, timeout, "intellinetpdu", {})
+
+
+def make(fake_pdu, collector=None, password=None, interval=30, clock=time.monotonic):
+    username = USERNAME if password else None
+    target = Target("rack1", fake_pdu.url, username, password)
+    settings = otlp(collector.url) if collector else None
+    return Poller(target, settings, interval, clock=clock)
+
+
+def metric(body, name):
+    metrics = body["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+    (found,) = [m for m in metrics if m["name"] == name]
+    return found["gauge"]["dataPoints"][0]
+
+
+def test_good_poll_pushes_readings(fake_pdu, fake_collector):
+    poller = make(fake_pdu, fake_collector)
+    assert poller.poll_once() is True
+    ((_, _, body),) = fake_collector.requests
+    assert metric(body, "intellinetpdu.up")["asInt"] == "1"
+    assert fake_pdu.requests == ["/status.xml"]
+    assert (poller.snapshot.read_ok, poller.snapshot.push_ok) == (True, True)
+
+
+def test_without_otlp_nothing_is_pushed(fake_pdu):
+    poller = make(fake_pdu)
+    assert poller.poll_once() is True
+    assert poller.snapshot.push_ok is None
+
+
+def test_failed_read_pushes_up_zero(fake_pdu, fake_collector):
+    fake_pdu.status_code = 500
+    poller = make(fake_pdu, fake_collector)
+    assert poller.poll_once() is False
+    assert metric(fake_collector.requests[0][2], "intellinetpdu.up")["asInt"] == "0"
+    assert poller.snapshot.read_error == "PDUResponseError"
+
+
+def test_failed_push_is_reported(fake_pdu, fake_collector):
+    fake_collector.status_code = 500
+    poller = make(fake_pdu, fake_collector)
+    assert poller.poll_once() is False
+    assert (poller.snapshot.push_ok, poller.snapshot.push_error) == (False, "HTTP 500")
+
+
+def test_last_success_survives_a_failed_read(fake_pdu):
+    poller = make(fake_pdu)
+    poller.poll_once()
+    fake_pdu.status_code = 500
+    poller.poll_once()
+    names = [p.name for p in poller.snapshot.points]
+    assert names == ["intellinetpdu.up", "intellinetpdu.last_success.time"]
+
+
+def test_identity_read_once_then_hourly(fake_pdu):
+    now = [1000.0]
+    poller = make(fake_pdu, password=PASSWORD, clock=lambda: now[0])
+    poller.poll_once()
+    poller.poll_once()
+    assert fake_pdu.requests.count("/info_system.htm") == 1
+    assert poller.snapshot.resource["host.id"] == "02-00-00-00-00-01"
+    now[0] += 3600
+    poller.poll_once()
+    assert fake_pdu.requests.count("/info_system.htm") == 2
+
+
+def test_failed_identity_is_retried_each_poll(fake_pdu):
+    page = fake_pdu.pages.pop("info_system.htm")
+    poller = make(fake_pdu, password=PASSWORD)
+    poller.poll_once()
+    assert "host.id" not in poller.snapshot.resource
+    fake_pdu.pages["info_system.htm"] = page
+    poller.poll_once()
+    assert "host.id" in poller.snapshot.resource
+
+
+def test_wrong_password_keeps_readings_and_warns_once(fake_pdu, caplog):
+    poller = make(fake_pdu, password=WRONG_PASSWORD)
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            assert poller.poll_once() is True
+    assert len(caplog.records) == 1
+    assert WRONG_PASSWORD not in caplog.text
+    assert "host.id" not in poller.snapshot.resource
+
+
+def test_failures_are_logged_on_change_only(fake_pdu, caplog):
+    fake_pdu.status_code = 500
+    poller = make(fake_pdu)
+    with caplog.at_level(logging.INFO):
+        poller.poll_once()
+        poller.poll_once()
+        fake_pdu.status_code = 200
+        poller.poll_once()
+    assert [r.levelname for r in caplog.records] == ["WARNING", "INFO"]
+
+
+def test_debug_log_reports_every_failure_with_its_cause(fake_pdu, caplog):
+    poller = make(fake_pdu, password=WRONG_PASSWORD)
+    fake_pdu.status_code = 500
+    with caplog.at_level(logging.DEBUG, logger="intellinetpdu"):
+        poller.poll_once()
+        poller.poll_once()
+    levels = [r.levelname for r in caplog.records]
+    assert levels.count("WARNING") == 1
+    failures = [r for r in caplog.records if r.levelname == "DEBUG" and "failed" in r.message]
+    assert len(failures) == 2
+    assert WRONG_PASSWORD not in caplog.text
+
+
+def test_debug_log_reports_successes(fake_pdu, fake_collector, caplog):
+    with caplog.at_level(logging.DEBUG, logger="intellinetpdu"):
+        make(fake_pdu, fake_collector).poll_once()
+    assert "rack1: read status in" in caplog.text
+    assert "rack1: pushed" in caplog.text
+    assert "answered HTTP 200" in caplog.text
+
+
+def test_default_level_hides_successes(fake_pdu, fake_collector, caplog):
+    with caplog.at_level(logging.INFO, logger="intellinetpdu"):
+        make(fake_pdu, fake_collector).poll_once()
+    assert caplog.records == []
+
+
+def test_unexpected_error_logs_frames_not_message(fake_pdu, monkeypatch, caplog):
+    poller = make(fake_pdu, interval=0.01)
+    secret = f"secret-{WRONG_PASSWORD}"
+
+    def broken():
+        raise RuntimeError(secret)
+
+    monkeypatch.setattr(poller, "poll_once", broken)
+    stop = threading.Event()
+    thread = threading.Thread(target=poller.run, args=(stop,))
+    with caplog.at_level(logging.DEBUG, logger="intellinetpdu"):
+        thread.start()
+        wait_for(lambda: "in broken" in caplog.text)
+        stop.set()
+        thread.join(timeout=5)
+    assert "poll failed unexpectedly: RuntimeError" in caplog.text
+    assert secret not in caplog.text
+
+
+def test_snapshot_is_stored_before_push(fake_pdu, fake_collector):
+    fake_collector.delay = 0.2
+    poller = make(fake_pdu, fake_collector)
+    thread = threading.Thread(target=poller.poll_once)
+    thread.start()
+    wait_for(lambda: poller.snapshot is not None)
+    assert poller.snapshot.push_ok is None
+    assert thread.is_alive()
+    thread.join()
+    assert poller.snapshot.push_ok is True
+
+
+def test_run_survives_errors_and_stops(fake_pdu, monkeypatch):
+    poller = make(fake_pdu, interval=0.01)
+    real = poller.poll_once
+    calls = []
+
+    def flaky():
+        calls.append(None)
+        if len(calls) == 1:
+            raise RuntimeError("bug")
+        return real()
+
+    monkeypatch.setattr(poller, "poll_once", flaky)
+    stop = threading.Event()
+    thread = threading.Thread(target=poller.run, args=(stop,))
+    thread.start()
+    wait_for(lambda: poller.snapshot is not None)
+    stop.set()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("pushing", [False, True])
+def test_stalled(fake_pdu, fake_collector, pushing):
+    now = [1000.0]
+    poller = make(fake_pdu, fake_collector if pushing else None, clock=lambda: now[0])
+    limit = 3 * 30 + 40 + (5 if pushing else 0)
+    assert not poller.stalled(1000 + limit)
+    assert poller.stalled(1000 + limit + 1)
+    now[0] = 2000.0
+    poller.poll_once()
+    assert not poller.stalled(2000 + limit)
+    assert poller.stalled(2000 + limit + 1)
+
+
+def test_readings_do_not_send_the_password(fake_pdu):
+    poller = make(fake_pdu, password=PASSWORD)
+    poller.poll_once()
+    poller.poll_once()
+    sent = dict(zip(fake_pdu.requests, fake_pdu.auth_headers, strict=True))
+    assert sent["/status.xml"] is None
+    assert sent["/info_system.htm"] is not None
+
+
+def test_password_is_used_if_readings_require_it(fake_pdu):
+    fake_pdu.protect_status = True
+    poller = make(fake_pdu, password=PASSWORD)
+    assert poller.poll_once() is True
+    assert poller.poll_once() is True
+    # One refused attempt, then the password straight away.
+    assert fake_pdu.requests.count("/status.xml") == 3
+
+
+def test_protected_readings_without_password_fail(fake_pdu):
+    fake_pdu.protect_status = True
+    poller = make(fake_pdu)
+    assert poller.poll_once() is False
+    assert poller.snapshot.read_error == "AuthenticationError"
+
+
+def test_limits_are_exported_with_credentials(fake_pdu):
+    poller = make(fake_pdu, password=PASSWORD)
+    poller.poll_once()
+    poller.poll_once()
+    assert [p.value for p in poller.snapshot.points if p.name == "hw.voltage.limit"] == [250, 300]
+    assert fake_pdu.requests.count("/config_threshold.htm") == 1
+
+
+def test_unreadable_limits_do_not_hide_identity(fake_pdu):
+    del fake_pdu.pages["config_threshold.htm"]
+    poller = make(fake_pdu, password=PASSWORD)
+    poller.poll_once()
+    assert "host.id" in poller.snapshot.resource
+    assert not [p for p in poller.snapshot.points if p.name.endswith(".limit")]
+
+
+def authorization(poller):
+    """The current state, or None if the metric is absent."""
+    found = [
+        dict(p.attributes)["intellinetpdu.authorization.state"]
+        for p in poller.snapshot.points
+        if p.name == "intellinetpdu.authorization" and p.value == 1
+    ]
+    return found[0] if found else None
+
+
+@pytest.mark.parametrize(
+    ("password", "state"), [(PASSWORD, "ok"), (WRONG_PASSWORD, "failed"), (None, "none")]
+)
+def test_authorization_metric(fake_pdu, password, state):
+    poller = make(fake_pdu, password=password)
+    poller.poll_once()
+    poller.poll_once()
+    assert authorization(poller) == state
+
+
+def test_authorization_recovers_when_the_password_is_accepted(fake_pdu):
+    page = fake_pdu.pages.pop("info_system.htm")
+    poller = make(fake_pdu, password=PASSWORD)
+    poller.poll_once()
+    assert authorization(poller) is None  # the page is broken: nothing was asked yet
+    fake_pdu.pages["info_system.htm"] = page
+    poller.poll_once()
+    assert authorization(poller) == "ok"
+
+
+@pytest.mark.parametrize("password", [WRONG_PASSWORD, None])
+def test_refused_readings_report_failed_authorization(fake_pdu, password):
+    fake_pdu.protect_status = True
+    poller = make(fake_pdu, password=password)
+    poller.poll_once()
+    assert (poller.snapshot.read_ok, authorization(poller)) == (False, "failed")
+
+
+def test_unreachable_pdu_reports_no_authorization_state(fake_pdu):
+    poller = make(fake_pdu, password=PASSWORD)
+    poller.poll_once()
+    fake_pdu.status_code = 500
+    poller.poll_once()
+    assert authorization(poller) is None
+
+
+def test_wrong_password_costs_one_refused_request_per_poll(fake_pdu):
+    poller = make(fake_pdu, password=WRONG_PASSWORD)
+    poller.poll_once()
+    assert len(fake_pdu.requests) == 2  # status.xml and one identity page
