@@ -3,6 +3,9 @@
 Python API for the Intellinet 163682 IP smart PDU (8 outlets). It talks to the
 device's web interface over HTTP.
 
+See the [manufacturer's product page](https://intellinetsolutions.com/products/intellinet-en-19-intelligent-8-port-pdu-163682)
+or the [device overview](docs/product.md).
+
 ## Command line
 
 Install the `intellinetpdu` command from a checkout of this repository:
