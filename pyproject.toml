@@ -6,7 +6,10 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
-dependencies = ["requests>=2.31"]
+dependencies = [
+    "paho-mqtt>=2.1",
+    "requests>=2.31",
+]
 
 [project.scripts]
 intellinetpdu = "intellinetpdu.cli:main"

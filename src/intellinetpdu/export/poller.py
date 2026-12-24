@@ -13,6 +13,7 @@ from .config import OtlpSettings, Target
 from .detail import cause_chain, frames
 from .identity import Identity, read_identity, resource_attributes
 from .metrics import Point, build_points
+from .mqtt import MqttPublisher
 from .otlp import PushError, encode, send
 
 log = logging.getLogger("intellinetpdu")
@@ -42,6 +43,7 @@ class Poller:
         otlp: OtlpSettings | None,
         interval: float,
         clock: Callable[[], float] = time.monotonic,
+        mqtt: MqttPublisher | None = None,
     ):
         self.name = target.name
         self.snapshot: Snapshot | None = None  # replaced whole, so safe to read from any thread
@@ -49,6 +51,7 @@ class Poller:
         self._otlp = otlp
         self._interval = interval
         self._clock = clock
+        self._mqtt = mqtt
         self._pdu = PDU(target.url, target.username, target.password, timeout=PDU_TIMEOUT)
         self._created = clock()
         self._start_ns = time.time_ns()
@@ -95,6 +98,17 @@ class Poller:
             return None
         return "ok" if accepted else "failed"
 
+    def _publish_mqtt(self, status: Status | None) -> str | None:
+        """Send the reading, or mark the PDU unavailable. Returns an error, or None."""
+        if self._mqtt is None:
+            return None
+        if status is None:
+            error = self._mqtt.publish_unavailable(self.name)
+        else:
+            error = self._mqtt.publish_status(self.name, status, self._identity)
+        self._report("publishing to MQTT", error)
+        return error
+
     def poll_once(self) -> bool:
         """Read and push once. True if both worked."""
         status, read_error, read_detail, refused = None, None, "", False
@@ -115,6 +129,7 @@ class Poller:
         limits = self._identity.limits if self._identity else None
         authorization = self._authorization(status, refused)
         points = build_points(self.name, status, self._last_success, limits, authorization)
+        mqtt_worked = self._publish_mqtt(status) is None
         previous = self.snapshot
         self.snapshot = Snapshot(
             resource=resource,
@@ -124,8 +139,9 @@ class Poller:
             push_error=previous.push_error if previous else None,
             finished=self._clock(),
         )
+        worked = status is not None and mqtt_worked
         if self._otlp is None:
-            return status is not None
+            return worked
 
         push_error, push_detail = None, ""
         try:
@@ -135,7 +151,7 @@ class Poller:
             push_error, push_detail = str(error), error.detail
         self._report("pushing", push_error, push_detail)
         self.snapshot = replace(self.snapshot, push_ok=push_error is None, push_error=push_error)
-        return status is not None and push_error is None
+        return worked and push_error is None
 
     def run(self, stop: threading.Event) -> None:
         while not stop.is_set():

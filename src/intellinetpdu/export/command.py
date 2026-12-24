@@ -12,7 +12,8 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from typing import NoReturn
 
-from .config import ConfigError, load_targets, otlp_settings, single_target
+from .config import ConfigError, load_targets, mqtt_settings, otlp_settings, single_target
+from .mqtt import MqttPublisher, check_unique_node_ids
 from .poller import Poller
 from .server import make_server, parse_listen
 
@@ -43,6 +44,11 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         type=_interval,
         metavar="SECONDS",
         help=f"time between reads (default: {DEFAULT_INTERVAL:g})",
+    )
+    parser.add_argument(
+        "--mqtt",
+        metavar="URL",
+        help="publish to an MQTT broker for Home Assistant (mqtt[s]://host)",
     )
     parser.add_argument("--listen", metavar="HOST:PORT", help="serve /metrics and /health")
     parser.add_argument(
@@ -136,30 +142,47 @@ def run(
                     error("INTELLINETPDU_URL is not set")
                 targets = [single_target(url, username, password)]
             otlp = otlp_settings(settings)
+            mqtt = mqtt_settings(settings, args.mqtt)
+            if mqtt:
+                check_unique_node_ids([target.name for target in targets])
         except ConfigError as problem:
             error(str(problem))
         if args.once and len(targets) > ONCE_LIMIT:
             error(f"--once handles at most {ONCE_LIMIT} PDUs; run without --once for more")
-        if otlp is None and (args.once or not args.listen):
-            needed = "OTEL_EXPORTER_OTLP_ENDPOINT" + ("" if args.once else " or --listen")
-            error(f"nothing to do: set {needed}")
+        if otlp is None and mqtt is None and (args.once or not args.listen):
+            error(
+                "nothing to do: set OTEL_EXPORTER_OTLP_ENDPOINT or --mqtt"
+                + ("" if args.once else " or --listen")
+            )
 
         interval = args.interval or DEFAULT_INTERVAL
-        pollers = [Poller(target, otlp, interval) for target in targets]
+        publisher = MqttPublisher(mqtt) if mqtt else None
+        if publisher and not publisher.start():
+            problem = (
+                f"refused the connection ({publisher.refusal})"
+                if publisher.refusal
+                else "is not reachable yet"
+            )
+            log.warning("MQTT broker %s:%s %s; still trying", mqtt.host, mqtt.port, problem)
+        pollers = [Poller(target, otlp, interval, mqtt=publisher) for target in targets]
         log.debug(
             "%d PDU(s), %s",
             len(pollers),
             "pushing to the collector" if otlp else "not pushing",
         )
-        if args.once:
-            with ThreadPoolExecutor(max_workers=len(pollers)) as pool:
-                results = list(pool.map(Poller.poll_once, pollers))
-            return 0 if all(results) else 1
-        server = None
-        if args.listen:
-            try:
-                server = make_server(*parse_listen(args.listen), pollers)
-            except (ValueError, OSError) as problem:
-                error(f"cannot listen on {args.listen}: {problem}")
-        _serve(pollers, server)
-        return 0
+        try:
+            if args.once:
+                with ThreadPoolExecutor(max_workers=len(pollers)) as pool:
+                    results = list(pool.map(Poller.poll_once, pollers))
+                return 0 if all(results) else 1
+            server = None
+            if args.listen:
+                try:
+                    server = make_server(*parse_listen(args.listen), pollers)
+                except (ValueError, OSError) as problem:
+                    error(f"cannot listen on {args.listen}: {problem}")
+            _serve(pollers, server)
+            return 0
+        finally:
+            if publisher:
+                publisher.close()
