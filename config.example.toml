@@ -1,0 +1,39 @@
+# intellinetpdu user config. Copy to ~/.config/intellinetpdu/config.toml (or
+# $XDG_CONFIG_HOME/intellinetpdu/config.toml) and run: chmod 600 on it.
+#
+# Everything is optional. Flags override environment variables, which override this file.
+# A password may be written here ("password") or kept in a file ("password_file", relative
+# to this file's directory or $CREDENTIALS_DIRECTORY). A file with an inline password
+# that other users can read triggers a warning.
+
+[[pdu]]
+name = "rack1"                     # letters, digits, _ . -; use it as: intellinetpdu -p rack1 ...
+url = "http://pdu1.example.com"
+username = "admin"
+password = "<YOUR_PASSWORD>"
+
+[[pdu]]
+name = "rack2"
+url = "http://pdu2.example.com"
+username = "monitor"
+password_file = "rack2-password"
+# host_id = "asset-42"             # instead of the MAC address, for exports
+
+[export]
+# interval = 30                    # seconds between reads, 5-86400 (not used by --once)
+# listen = "127.0.0.1:16368"       # serve /metrics and /health (not used by --once)
+
+# [otlp]
+# endpoint = "https://collector.example.com:4318"   # or metrics_endpoint, used as is
+# token_file = "otlp-token"        # or: token = "<YOUR_TOKEN>"; sent as Authorization: Bearer
+# timeout = 10                     # seconds
+# service_name = "intellinetpdu"
+# headers = { "x-team" = "infra" }
+# resource_attributes = { "site" = "lab" }
+
+# [mqtt]
+# url = "mqtts://broker.example.com"
+# username = "homeassistant"
+# password_file = "mqtt-password"  # or: password = "<YOUR_PASSWORD>"
+# discovery_prefix = "homeassistant"
+# topic_prefix = "intellinetpdu"

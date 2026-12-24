@@ -16,15 +16,17 @@ Both run as a throwaway unprivileged user in a tight sandbox.
 ```sh
 sudo install -m 755 intellinetpdu-*.pyz /usr/local/bin/intellinetpdu
 sudo install -d /etc/intellinetpdu
-sudo install -m 600 export.env.example /etc/intellinetpdu/export.env
+sudo install -m 600 config.toml.example /etc/intellinetpdu/config.toml
 sudo cp intellinetpdu-*.service intellinetpdu-push.timer /etc/systemd/system/
 ```
 
-Set the PDU address and the collector in `export.env`. For Prometheus scraping
-only, remove the `OTEL_EXPORTER_OTLP_ENDPOINT` line.
+Set your PDUs and the collector in `config.toml`, one `[[pdu]]` table per PDU. For
+Prometheus scraping only, remove the `[otlp]` table. The file may hold passwords: keep it
+owned by root with mode 0600. The units load it as a credential, so the service sees a
+private copy and can use inline passwords without a permission warning.
 
 ```sh
-sudoedit /etc/intellinetpdu/export.env
+sudoedit /etc/intellinetpdu/config.toml
 sudo systemctl daemon-reload
 sudo systemctl enable --now intellinetpdu-exporter.service    # continuous
 # or: sudo systemctl enable --now intellinetpdu-push.timer    # every minute
@@ -37,30 +39,32 @@ journalctl -u 'intellinetpdu-*' -n 20
 curl http://127.0.0.1:16368/health    # exporter service only
 ```
 
-## Several PDUs
+## Settings
 
-```sh
-sudo install -m 644 pdus.toml.example /etc/intellinetpdu/pdus.toml
-sudoedit /etc/intellinetpdu/pdus.toml
-```
-
-Create each `password_file` named there as `/etc/intellinetpdu/<name>`, owned by
-root with mode 0600. Then add a drop-in, which upgrades do not overwrite, with
+Everything about PDUs, the collector and MQTT is in `config.toml`; see
+`config.toml.example` for the options. A secret may also live in its own file: name it with
+`password_file` or `token_file` (a relative name is read from the credentials directory),
+create it as root with mode 0600, and add a drop-in, which upgrades do not overwrite, with
 `sudo systemctl edit intellinetpdu-exporter.service`:
 
 ```ini
 [Service]
-ExecStart=
-ExecStart=/usr/local/bin/intellinetpdu export --listen 127.0.0.1:16368 --config /etc/intellinetpdu/pdus.toml
 LoadCredential=rack2-password:/etc/intellinetpdu/rack2-password
 ```
 
-For the timer, edit `intellinetpdu-push.service` the same way, with
-`export --once --config /etc/intellinetpdu/pdus.toml`. Restart the service
+For the timer, edit `intellinetpdu-push.service` the same way. Restart the service
 afterwards.
 
-The comments in the unit files show how to add a collector token and an IP allow
-list. Put those in a drop-in too.
+To change the port, add `ExecStart=` and `SocketBindAllow=` lines to the drop-in; the unit
+only lets the exporter bind `tcp:16368`.
+
+Settings for the process itself (a proxy, `INTELLINETPDU_LOG_LEVEL=debug`) go in the
+optional `/etc/intellinetpdu/export.env`; install `export.env.example` for them. The
+units' `[Service]` options such as an IP allow list are described in comments in the unit
+files; put those in a drop-in too.
+
+The units run as a dynamic user without a home directory, so they never read a per-user
+config file, only the one passed with `--config`.
 
 ## Upgrade
 

@@ -1,37 +1,40 @@
-# Example. Edit examples/pdus.toml, then:
-#   OTEL_EXPORTER_OTLP_ENDPOINT=https://collector.example.com:4318 docker compose up -d
-# To try it with a throwaway collector that prints what it receives:
-#   OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318 docker compose --profile collector up
+# Example. Edit examples/config.toml (PDUs, and optionally [otlp] and [mqtt]), then:
+#   docker compose up -d
+# /metrics is served on 127.0.0.1:16368 either way. A collector is optional; see the
+# commented "collector" service at the bottom to try one that prints what it receives.
 services:
   exporter:
     build: .
     image: intellinetpdu:local
     environment:
-      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       # If the collector is behind a proxy. List your PDUs in NO_PROXY.
       HTTP_PROXY: ${HTTP_PROXY:-}
       HTTPS_PROXY: ${HTTPS_PROXY:-}
       NO_PROXY: ${NO_PROXY:-}
-      # INTELLINETPDU_OTLP_TOKEN_FILE: /run/secrets/otlp_token
+      # Environment variables override the config file, for a quick change:
+      # OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
     volumes:
-      - ./examples/pdus.toml:/etc/intellinetpdu/pdus.toml:ro,z
+      - ./examples/config.toml:/etc/intellinetpdu/config.toml:ro,z
     ports:
       - "127.0.0.1:16368:16368" # /metrics and /health have no authentication
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     restart: unless-stopped
-    # Secrets keep the host file's permissions, so UID 10001 must be able to read it.
+    # The image runs as UID 1000. Secrets keep the host file's permissions, so that user
+    # must be able to read them. Reference them from config.toml with password_file/token_file.
     # secrets:
     #   - otlp_token
     #   - rack2_password   # password_file = "/run/secrets/rack2_password"
 
-  collector:
-    image: docker.io/otel/opentelemetry-collector:0.167.0@sha256:5aa3a4501ec3748a48ec7bc1558ce8803d8250f3f859cd8fbc789f3f771dac83
-    profiles: [collector]
-    command: ["--config=/etc/otelcol/config.yaml"]
-    volumes:
-      - ./examples/otel-collector.yaml:/etc/otelcol/config.yaml:ro,z
+  # Debugging only: a throwaway collector that prints what it receives. To use it, uncomment
+  # it, set `[otlp] endpoint = "http://collector:4318"` in examples/config.toml, and run
+  # `docker compose up` (it is not needed for normal use).
+  # collector:
+  #   image: docker.io/otel/opentelemetry-collector:latest
+  #   command: ["--config=/etc/otelcol/config.yaml"]
+  #   volumes:
+  #     - ./examples/otel-collector.yaml:/etc/otelcol/config.yaml:ro,z
 
 # secrets:
 #   otlp_token:

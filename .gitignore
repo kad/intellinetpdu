@@ -227,3 +227,4 @@ __marimo__/
 .venv/
 examples/secrets/
 *.env
+docs/superpowers/

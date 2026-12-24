@@ -25,8 +25,11 @@ AUTH = "Basic " + base64.b64encode(f"{USERNAME}:{PASSWORD}".encode()).decode()
 
 
 @pytest.fixture(autouse=True)
-def clean_environment(monkeypatch):
-    """A developer's proxy, OTLP or PDU settings must not leak into the tests."""
+def clean_environment(monkeypatch, tmp_path_factory):
+    """A developer's proxy, OTLP or PDU settings, or own config file, must not leak in."""
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
     for name in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
         monkeypatch.delenv(name, raising=False)
         monkeypatch.delenv(name.upper(), raising=False)

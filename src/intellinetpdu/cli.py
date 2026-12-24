@@ -3,10 +3,13 @@
 import argparse
 import os
 import sys
+from collections.abc import Mapping
 
+from . import userconfig
 from .client import PDU
 from .errors import PDUError
 from .export import command as export_command
+from .export.config import ConfigError, Target
 from .models import Status
 from .parsing import OUTLET_COUNT, check_outlet_name
 
@@ -58,6 +61,39 @@ def _outlet_name(text: str) -> str:
     return text
 
 
+def _add_selectors(parser: argparse.ArgumentParser, *, suppress: bool) -> None:
+    """The options that say which PDU and which files; also accepted after the command."""
+    default = {"default": argparse.SUPPRESS} if suppress else {}
+    parser.add_argument(
+        "-u",
+        "--url",
+        type=export_command.non_empty,
+        help=f"device URL, overrides {URL_VARIABLE}",
+        **default,
+    )
+    parser.add_argument(
+        "-p",
+        "--pdu",
+        metavar="NAME",
+        help="a PDU from the config file, instead of --url",
+        **default,
+    )
+    parser.add_argument(
+        "-c",
+        "--config",
+        metavar="PATH",
+        help=f"config file (default: {userconfig.DEFAULT_PATH_HINT})",
+        **default,
+    )
+    parser.add_argument(
+        "-e",
+        "--env-file",
+        metavar="PATH",
+        help=f"read settings from this file, over the environment (default: {DEFAULT_ENV_FILE})",
+        **default,
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="intellinetpdu",
@@ -67,32 +103,34 @@ def _build_parser() -> argparse.ArgumentParser:
             f"{USERNAME_VARIABLE}, {PASSWORD_VARIABLE} (not needed for status and sensors)"
         ),
     )
-    parser.add_argument("--url", help=f"device URL, overrides {URL_VARIABLE}")
-    parser.add_argument(
-        "--env-file",
-        metavar="PATH",
-        help=f"read settings from this file, over the environment (default: {DEFAULT_ENV_FILE})",
-    )
+    _add_selectors(parser, suppress=False)
     commands = parser.add_subparsers(dest="command", required=True, metavar="command")
 
-    commands.add_parser("status", help="show sensors and outlet states, no password needed")
-    commands.add_parser("info", help="show everything: readings, outlets, limits and settings")
-    commands.add_parser("sensors", help="show current, temperature, humidity and alarm state")
+    for name, text in (
+        ("status", "show sensors and outlet states, no password needed"),
+        ("info", "show everything: readings, outlets, limits and settings"),
+        ("sensors", "show current, temperature, humidity and alarm state"),
+    ):
+        _add_selectors(commands.add_parser(name, help=text), suppress=True)
 
     outlets = commands.add_parser("outlets", help="show outlet states and names")
+    _add_selectors(outlets, suppress=True)
     outlets.add_argument(
         "outlets", nargs="*", type=_outlet_number, metavar="N", help="default: all outlets"
     )
 
     rename = commands.add_parser("rename", help="change an outlet's name")
+    _add_selectors(rename, suppress=True)
     rename.add_argument("outlet", type=_outlet_number, metavar="N")
     rename.add_argument("name", type=_outlet_name, metavar="NAME")
 
     for command, (description, _) in _SWITCH_COMMANDS.items():
         switch = commands.add_parser(command, help=description)
+        _add_selectors(switch, suppress=True)
         switch.add_argument("outlets", nargs="+", type=_outlet_number, metavar="N")
 
     export = commands.add_parser("export", help="send readings to a monitoring system")
+    _add_selectors(export, suppress=True)
     export_command.add_arguments(export)
 
     return parser
@@ -178,6 +216,44 @@ def _show_outlets(pdu: PDU, numbers: list[int]) -> None:
             print(f"{outlet.number}  {'on' if outlet.is_on else 'off':<5}  {outlet.name}")
 
 
+def _resolve_pdu(
+    args: argparse.Namespace,
+    config: userconfig.UserConfig | None,
+    settings: Mapping[str, str],
+    parser: argparse.ArgumentParser,
+) -> tuple[str, str | None, str | None, str | None]:
+    """The (url, username, password, configured name) a one-shot command talks to.
+
+    Order: --url, --pdu, INTELLINETPDU_URL, the config's only PDU. Credentials come from
+    the environment for the first and third, and from the config for the others, so a stray
+    exported credential never replaces a configured PDU's.
+    """
+    environment = (settings.get(USERNAME_VARIABLE), settings.get(PASSWORD_VARIABLE))
+    targets = config.targets if config else []
+    names = ", ".join(target.name for target in targets)
+    chosen: Target | None = None
+    if args.pdu is not None:
+        if args.url:
+            parser.error("--pdu cannot be combined with --url")
+        if not targets:
+            parser.error("--pdu needs a config file with [[pdu]] tables")
+        chosen = next((target for target in targets if target.name == args.pdu), None)
+        if chosen is None:
+            parser.error(f"no PDU named {args.pdu!r} in {config.path}; configured: {names}")
+    elif args.url:
+        return args.url, *environment, None
+    elif settings.get(URL_VARIABLE) and not (args.config and targets):
+        # A config file named on the command line is not overridden by an exported URL.
+        return settings[URL_VARIABLE], *environment, None
+    elif len(targets) == 1:
+        chosen = targets[0]
+    elif targets:
+        parser.error(f"several PDUs are configured; choose one with --pdu: {names}")
+    else:
+        parser.error(f"{URL_VARIABLE} is not set")
+    return chosen.url, chosen.username, chosen.password, chosen.name
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -193,17 +269,37 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError) as error:
             parser.error(f"cannot read env file {env_file}: {error}")
 
-    url = args.url or settings.get(URL_VARIABLE)
-    username = settings.get(USERNAME_VARIABLE)
-    password = settings.get(PASSWORD_VARIABLE)
+    try:
+        config = userconfig.find(args.config, os.environ)
+    except ConfigError as error:
+        parser.error(str(error))
+    if config and config.warning:
+        print(f"intellinetpdu: warning: {config.warning}", file=sys.stderr)
+    if args.command == "export" and args.mqtt:
+        # A broker from a flag never receives the file's broker credentials.
+        settings["INTELLINETPDU_MQTT_URL"] = args.mqtt
+    settings = userconfig.merge_settings(config, settings)
+
     if args.command == "export":
-        return export_command.run(args, settings, url, username, password, parser.error)
-    required = [(URL_VARIABLE, url)]
-    if args.command not in _OPEN_COMMANDS:
-        required += [(USERNAME_VARIABLE, username), (PASSWORD_VARIABLE, password)]
-    for variable, value in required:
-        if not value:
-            parser.error(f"{variable} is not set")
+        if args.pdu is not None:
+            parser.error("--pdu does not apply to export, which reads every configured PDU")
+        url = args.url or settings.get(URL_VARIABLE)
+        return export_command.run(
+            args,
+            settings,
+            config,
+            url,
+            settings.get(USERNAME_VARIABLE),
+            settings.get(PASSWORD_VARIABLE),
+            parser.error,
+        )
+    url, username, password, configured = _resolve_pdu(args, config, settings, parser)
+    if args.command not in _OPEN_COMMANDS and not (username and password):
+        if configured:
+            parser.error(f"PDU {configured!r} has no username and password in {config.path}")
+        for variable, value in ((USERNAME_VARIABLE, username), (PASSWORD_VARIABLE, password)):
+            if not value:
+                parser.error(f"{variable} is not set")
 
     try:
         with PDU(url, username, password) as pdu:

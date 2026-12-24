@@ -39,6 +39,73 @@ device could not be queried or controlled, and 2 for invalid usage. As with the
 library, `on`, `off` and `cycle` report that the command was sent; run `outlets`
 to confirm the result.
 
+### Config file
+
+Settings can live in a TOML file, found at `$XDG_CONFIG_HOME/intellinetpdu/config.toml`
+or `~/.config/intellinetpdu/config.toml`. `-c/--config PATH` uses another file, and a file
+that is missing or invalid is an error. Start from [config.example.toml](config.example.toml):
+
+```toml
+[[pdu]]
+name = "rack1"
+url = "http://pdu1.example.com"
+username = "admin"
+password = "<YOUR_PASSWORD>"           # or password_file = "rack1-password"
+
+[export]
+listen = "127.0.0.1:16368"
+
+[otlp]
+endpoint = "https://collector.example.com:4318"
+
+[mqtt]
+url = "mqtts://broker.example.com"
+username = "homeassistant"
+password_file = "mqtt-password"
+```
+
+Flags override environment variables and the `.env` file, which override the config file.
+The file may hold several PDUs. Pick one with `-p/--pdu NAME` instead of `--url`; with a
+single PDU in the file it is the default, and with several you must choose:
+
+```sh
+intellinetpdu -p rack1 outlets
+intellinetpdu -p rack2 on 4
+intellinetpdu export               # all configured PDUs, MQTT and OTLP from the file
+```
+
+`INTELLINETPDU_URL` and `--url` still select one PDU, with credentials from
+`INTELLINETPDU_USERNAME` and `INTELLINETPDU_PASSWORD`. Those variables never replace the
+credentials of a PDU named in the file. The PDUs of a file named with `-c` are the
+exception to the order above: `INTELLINETPDU_URL`, whether exported or from `.env` or
+`--env-file`, does not replace them. A one-shot command given `--url` uses that URL
+instead, while `export` rejects `--url` together with such a file. `INTELLINETPDU_URL`
+and `--url` do replace the PDUs of the default file.
+
+A secret from the file is never sent to a server it was not written for. If the
+environment or a flag sets another OTLP endpoint (`OTEL_EXPORTER_OTLP_ENDPOINT`,
+`..._METRICS_ENDPOINT`) or MQTT broker (`INTELLINETPDU_MQTT_URL`, `--mqtt`), the file's
+token, headers and broker credentials are ignored. Setting only some credentials in the
+environment (for example `INTELLINETPDU_MQTT_PASSWORD_FILE`) replaces the file's whole
+credential group but keeps its URL.
+
+An `Authorization` header set in the environment's OTLP headers also wins over the file's
+`token` or `token_file`.
+
+`--pdu` does not apply to `export`, which always reads every configured PDU.
+
+Passwords can be written in the file (`password`, `token`, header values) or kept in
+separate files (`password_file`, `token_file`; relative paths are read from the config
+file's directory, or `$CREDENTIALS_DIRECTORY`). If the file holds an inline secret and
+other users can read it, the command warns on stderr and tells you to run
+`chmod 600`. URLs in the file must not
+contain credentials: use `username` and `password` for a PDU or MQTT, and `token` or
+`headers` for OTLP. Passwords in separate
+files are not checked.
+
+Short flags: `-u --url`, `-p --pdu`, `-c --config`, `-e --env-file`, `-i --interval`,
+`-l --listen`, `-m --mqtt`, `-v --verbose`.
+
 ### Env files
 
 If the directory you run the command in has a `.env` file, settings are read from
@@ -107,7 +174,8 @@ still fetched without it, unless the PDU refuses.
 
 ### Several PDUs
 
-`--config pdus.toml` replaces `INTELLINETPDU_URL`:
+`--config pdus.toml` replaces `INTELLINETPDU_URL`, or put the same `[[pdu]]` tables in the
+[config file](#config-file):
 
 ```toml
 [[pdu]]
@@ -262,7 +330,7 @@ timer as the alternative. Both run as a throwaway unprivileged user in a tight
 sandbox. They need Python 3.12+ as `python3`.
 
 Each release has `intellinetpdu-<version>-linux-systemd.tar.gz` with the
-executable, the units, example settings and [install, upgrade and uninstall
+executable, the units, an example `config.toml` and [install, upgrade and uninstall
 steps](contrib/systemd/INSTALL.md). Unpack it and follow `INSTALL.md`. From a
 checkout, `make systemd-tarball` builds the same file in `dist/`.
 
@@ -283,26 +351,36 @@ location (`intellinetpdu_info`).
 make image                    # or: make image CONTAINER=podman
 ```
 
-The image runs as UID 10001 and by default does
-`export --config /etc/intellinetpdu/pdus.toml --listen 0.0.0.0:16368`. It is
+The image runs as UID 1000 and by default does
+`export --config /etc/intellinetpdu/config.toml --listen 0.0.0.0:16368`. It is
 `healthy` while `/health` answers 200; if you change the port, change the health
-check too.
-
-`compose.yaml` is a locked-down example. Edit `examples/pdus.toml`, then:
+check too. Mount a [config file](#config-file) there:
 
 ```sh
-OTEL_EXPORTER_OTLP_ENDPOINT=https://collector.example.com:4318 docker compose up -d
-# or try it with a collector that just prints what it receives
-OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318 docker compose --profile collector up
+docker run -v ./examples/config.toml:/etc/intellinetpdu/config.toml:ro \
+  -p 127.0.0.1:16368:16368 intellinetpdu:local
 ```
 
-For a collector token or PDU passwords, uncomment the secrets in `compose.yaml`
-and put the files in `examples/secrets/` (ignored by git). File secrets keep
-their host permissions, so UID 10001 must be able to read them, for example
-mode 0444 inside a directory only you can enter.
+`compose.yaml` is a locked-down example. Edit `examples/config.toml`, which holds the
+PDUs and, if you want them, `[otlp]` and `[mqtt]`, then:
 
-On SELinux systems, `compose.yaml` labels the two example files it mounts as
-shared container content (`:z`). Secret files are not labelled for you; run
+```sh
+docker compose up -d
+```
+
+A collector is optional (`/metrics` is served either way). `compose.yaml` has a commented
+`collector` service that prints what it receives, for debugging. Environment variables
+still override the file, for example `-e OTEL_EXPORTER_OTLP_ENDPOINT=...`.
+
+Keep passwords out of the config file in a container: use `password_file` and `token_file`
+with `/run/secrets/...` paths, and uncomment the secrets in `compose.yaml` with the files in
+`examples/secrets/` (ignored by git). The file then holds no inline secret, so it triggers
+no permission warning and can be mode 0644. File secrets keep their host permissions, so
+UID 1000 must be able to read them, which is the usual host user, or mode 0444 inside a
+directory only you can enter.
+
+On SELinux systems, `compose.yaml` labels the example files it mounts as shared container
+content (`:z`). Secret files are not labelled for you; run
 `chcon -t container_file_t examples/secrets/*` once.
 
 ## Standalone executable

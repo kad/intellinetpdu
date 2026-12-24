@@ -5,15 +5,20 @@ import secrets
 
 import pytest
 
+from intellinetpdu import userconfig
 from intellinetpdu.export.config import (
     ConfigError,
-    load_targets,
     mqtt_settings,
     otlp_settings,
     single_target,
 )
 
 SECRET = secrets.token_hex(8)
+
+
+def load_targets(path, credentials_dir):
+    return userconfig.load(path, credentials_dir).targets
+
 
 TWO_PDUS = """
 [[pdu]]
@@ -65,8 +70,6 @@ def test_credentials_directory_wins(config, tmp_path):
     "text",
     [
         "not = [ toml",
-        "",
-        "pdu = []",
         "pdu = 3",
         '[[pdu]]\nurl = "http://a.example.com"\n',
         '[[pdu]]\nname = "a"\n',
@@ -284,3 +287,53 @@ def test_mqtt_empty_prefix_means_default(variable):
     settings = {"INTELLINETPDU_MQTT_URL": "mqtt://b", f"INTELLINETPDU_MQTT_{variable}": ""}
     found = mqtt_settings(settings)
     assert (found.discovery_prefix, found.topic_prefix) == ("homeassistant", "intellinetpdu")
+
+
+def test_inline_password(config):
+    text = ONE + f'username = "u"\npassword = "{SECRET}"\n'
+    (target,) = load_targets(config(text), None)
+    assert (target.username, target.password) == ("u", SECRET)
+    assert SECRET not in repr(target)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        f'username = "u"\npassword = "{SECRET}"\npassword_file = "rack2-password"\n',
+        'username = "u"\npassword = ""\n',
+        f'password = "{SECRET}"\n',
+    ],
+)
+def test_inline_password_rejects(config, extra):
+    with pytest.raises(ConfigError) as error:
+        load_targets(config(ONE + extra), None)
+    assert SECRET not in str(error.value)
+
+
+def test_inline_otlp_token():
+    result = otlp_settings(
+        {
+            "OTEL_EXPORTER_OTLP_ENDPOINT": "https://c.example.com",
+            "OTEL_EXPORTER_OTLP_HEADERS": "authorization=other",
+            "_INTELLINETPDU_OTLP_TOKEN": SECRET,
+        }
+    )
+    assert result.headers == {"Authorization": f"Bearer {SECRET}"}
+    assert SECRET not in repr(result)
+
+
+def test_inline_otlp_token_must_be_one_token():
+    with pytest.raises(ConfigError) as error:
+        otlp_settings(BASE | {"_INTELLINETPDU_OTLP_TOKEN": f"{SECRET} two"})
+    assert SECRET not in str(error.value)
+
+
+def test_token_file_beats_inline_token(tmp_path):
+    settings = token_settings(tmp_path, "from-file") | {"_INTELLINETPDU_OTLP_TOKEN": "inline"}
+    assert otlp_settings(settings).headers["Authorization"] == "Bearer from-file"
+
+
+def test_url_passwords_stay_out_of_reprs():
+    url = f"http://user:{SECRET}@host.example.com"
+    assert SECRET not in repr(single_target(url, None, None))
+    assert SECRET not in repr(otlp_settings({"OTEL_EXPORTER_OTLP_ENDPOINT": url}))

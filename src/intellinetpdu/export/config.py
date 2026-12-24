@@ -6,7 +6,6 @@ import logging
 import math
 import os
 import re
-import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from importlib.metadata import version
@@ -17,7 +16,8 @@ log = logging.getLogger("intellinetpdu")
 SERVICE_NAME = "intellinetpdu"
 _NAME = re.compile(r"[A-Za-z0-9_.-]+")
 _TOKEN = re.compile(r"[\x21-\x7e]+")
-_PDU_KEYS = {"name", "url", "username", "password_file", "host_id"}
+_PDU_KEYS = {"name", "url", "username", "password", "password_file", "host_id"}
+INLINE_TOKEN_KEY = "_INTELLINETPDU_OTLP_TOKEN"  # set by the config file, not a public variable
 
 
 class ConfigError(Exception):
@@ -32,7 +32,7 @@ def package_version() -> str:
 @dataclass(frozen=True)
 class Target:
     name: str
-    url: str
+    url: str = field(repr=False)  # may carry a password
     username: str | None = None
     password: str | None = field(default=None, repr=False)
     host_id: str | None = None
@@ -44,7 +44,7 @@ class Target:
 
 @dataclass(frozen=True)
 class OtlpSettings:
-    url: str  # full metrics URL
+    url: str = field(repr=False)  # full metrics URL; may carry a password
     headers: dict[str, str] = field(repr=False)
     timeout: float  # seconds
     service_name: str
@@ -62,7 +62,7 @@ class MqttSettings:
     topic_prefix: str
 
 
-def _check_url(url: str, what: str, schemes: tuple[str, ...] = ("http", "https")) -> None:
+def check_url(url: str, what: str, schemes: tuple[str, ...] = ("http", "https")) -> None:
     try:
         parts = urlsplit(url)
         valid = parts.scheme in schemes and bool(parts.hostname)
@@ -87,46 +87,45 @@ def _read_secret(path: str, what: str) -> str:
 
 def single_target(url: str, username: str | None, password: str | None) -> Target:
     """The PDU given by URL alone, named after its host and port."""
-    _check_url(url, "the PDU URL")
+    check_url(url, "the PDU URL")
     name = urlsplit(url).netloc.rpartition("@")[2]
     return Target(name, url, username or None, password or None)
 
 
-def load_targets(path: str, credentials_dir: str | None) -> list[Target]:
-    """Read a TOML file of [[pdu]] tables."""
-    try:
-        with open(path, "rb") as file:
-            document = tomllib.load(file)
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
-        raise ConfigError(f"cannot read config {path}: {error}") from None
-
-    tables = document.get("pdu")
-    if set(document) != {"pdu"} or not isinstance(tables, list) or not tables:
-        raise ConfigError(f"{path} must contain [[pdu]] tables and nothing else")
-
-    base = credentials_dir or os.path.dirname(os.path.abspath(path))
+def parse_pdus(tables: object, where: str, base: str) -> list[Target]:
+    """Validate decoded [[pdu]] tables. `where` prefixes errors; `base` holds password files."""
+    if not isinstance(tables, list):
+        raise ConfigError(f"{where}: pdu must be a list of [[pdu]] tables")
     targets: list[Target] = []
     for number, table in enumerate(tables, start=1):
-        where = f"{path}, pdu {number}"
+        here = f"{where}, pdu {number}"
         if not isinstance(table, dict) or not all(isinstance(v, str) for v in table.values()):
-            raise ConfigError(f"{where}: every value must be a string")
+            raise ConfigError(f"{here}: every value must be a string")
         if unknown := set(table) - _PDU_KEYS:
-            raise ConfigError(f"{where}: unknown keys {', '.join(sorted(unknown))}")
+            raise ConfigError(f"{here}: unknown keys {', '.join(sorted(unknown))}")
         if missing := {"name", "url"} - set(table):
-            raise ConfigError(f"{where}: missing {', '.join(sorted(missing))}")
+            raise ConfigError(f"{here}: missing {', '.join(sorted(missing))}")
         name = table["name"]
         if not _NAME.fullmatch(name):
-            raise ConfigError(f"{where}: name may only contain letters, digits, '_', '.', '-'")
+            raise ConfigError(f"{here}: name may only contain letters, digits, '_', '.', '-'")
         if any(target.name == name for target in targets):
-            raise ConfigError(f"{where}: name {name!r} is used twice")
-        _check_url(table["url"], f"{where}: url")
-        if ("username" in table) != ("password_file" in table):
-            raise ConfigError(f"{where}: username and password_file go together")
-
+            raise ConfigError(f"{here}: name {name!r} is used twice")
+        check_url(table["url"], f"{here}: url")
+        if "@" in urlsplit(table["url"]).netloc:
+            # The client ignores them, and they would be a second place for a password.
+            raise ConfigError(
+                f"{here}: url must not contain credentials; use username and password"
+            )
+        if "password" in table and "password_file" in table:
+            raise ConfigError(f"{here}: set only one of password and password_file")
+        if ("username" in table) != ("password" in table or "password_file" in table):
+            raise ConfigError(f"{here}: username and a password go together")
         if table.get("username") == "":
-            raise ConfigError(f"{where}: username is empty")
+            raise ConfigError(f"{here}: username is empty")
+        if table.get("password") == "":
+            raise ConfigError(f"{here}: password is empty")
 
-        password = None
+        password = table.get("password")
         if "password_file" in table:
             password = _read_secret(os.path.join(base, table["password_file"]), "password file")
         targets.append(
@@ -162,17 +161,23 @@ def otlp_settings(settings: Mapping[str, str]) -> OtlpSettings | None:
         if not base:
             return None
         url = base.rstrip("/") + "/v1/metrics"
-    _check_url(url, "the OTLP endpoint")
+    check_url(url, "the OTLP endpoint")
 
     variable = "OTEL_EXPORTER_OTLP_METRICS_HEADERS"
     if not settings.get(variable):
         variable = "OTEL_EXPORTER_OTLP_HEADERS"
     headers = _pairs(settings.get(variable, ""), variable)
 
-    if token_file := settings.get("INTELLINETPDU_OTLP_TOKEN_FILE"):
-        token = _read_secret(token_file, "token file")
-        if not _TOKEN.fullmatch(token):
-            raise ConfigError(f"token file {token_file} must hold one token without spaces")
+    token_file = settings.get("INTELLINETPDU_OTLP_TOKEN_FILE")
+    if token_file or settings.get(INLINE_TOKEN_KEY):
+        if token_file:
+            token = _read_secret(token_file, "token file")
+            if not _TOKEN.fullmatch(token):
+                raise ConfigError(f"token file {token_file} must hold one token without spaces")
+        else:
+            token = settings[INLINE_TOKEN_KEY]
+            if not _TOKEN.fullmatch(token):
+                raise ConfigError("the OTLP token must be one token without spaces")
         headers = {k: v for k, v in headers.items() if k.lower() != "authorization"}
         headers["Authorization"] = f"Bearer {token}"
         parts = urlsplit(url)
@@ -204,7 +209,7 @@ def mqtt_settings(settings: Mapping[str, str], url: str | None = None) -> MqttSe
     url = url or settings.get("INTELLINETPDU_MQTT_URL")
     if not url:
         return None
-    _check_url(url, "the MQTT URL", ("mqtt", "mqtts"))
+    check_url(url, "the MQTT URL", ("mqtt", "mqtts"))
     parts = urlsplit(url)
     if parts.username or parts.password:
         raise ConfigError("the MQTT URL must not contain credentials; use the USERNAME variable")
