@@ -39,7 +39,12 @@ def prepare(tmp_path):
     log = tmp_path / "uv.log"
 
     def run(*arguments, **environment):
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("MAKE", "MFLAGS"))}
+        # Under `make release-prep BUMP=...` the outer make exports BUMP and its flags.
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k != "BUMP" and not k.startswith(("MAKE", "MFLAGS"))
+        }
         env |= {"PATH": f"{tools}{os.pathsep}{env['PATH']}", "UV_LOG": str(log)} | environment
         result = subprocess.run(
             ["make", "release-prep", *arguments], cwd=repo, env=env, capture_output=True, text=True
