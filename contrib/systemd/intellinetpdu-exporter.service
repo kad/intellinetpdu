@@ -6,20 +6,20 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/intellinetpdu export --listen 127.0.0.1:16368
-EnvironmentFile=/etc/intellinetpdu/export.env
+ExecStart=/usr/local/bin/intellinetpdu export --config %d/config.toml --listen 127.0.0.1:16368
+# %d is the credentials directory. The file is private to this service and read-only.
+LoadCredential=config.toml:/etc/intellinetpdu/config.toml
+EnvironmentFile=-/etc/intellinetpdu/export.env
 Restart=on-failure
 RestartSec=10
 # Exit status 2 is a configuration error.
 RestartPreventExitStatus=2
 
-# Optional collector token. Create the file as root, mode 0600, then uncomment:
-#LoadCredential=otlp-token:/etc/intellinetpdu/otlp-token
-#Environment=INTELLINETPDU_OTLP_TOKEN_FILE=%d/otlp-token
-
-# For several PDUs, add `--config /etc/intellinetpdu/pdus.toml` to ExecStart and
-# load each password_file named there:
+# Passwords and the collector token can sit in config.toml. To keep one in its own file,
+# name it with password_file or token_file there (relative names are read from the
+# credentials directory), create it as root with mode 0600, and load it:
 #LoadCredential=rack2-password:/etc/intellinetpdu/rack2-password
+#LoadCredential=otlp-token:/etc/intellinetpdu/otlp-token
 
 # Sandbox. The exporter needs no privileges, no devices and no writable files.
 DynamicUser=yes

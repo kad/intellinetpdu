@@ -54,7 +54,7 @@ def test_tarball_holds_what_a_host_needs(unpacked):
             "intellinetpdu-exporter.service",
             "intellinetpdu-push.service",
             "intellinetpdu-push.timer",
-            "pdus.toml.example",
+            "config.toml.example",
             PYZ,
         ]
     )

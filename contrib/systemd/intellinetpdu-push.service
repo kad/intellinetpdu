@@ -6,20 +6,20 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/intellinetpdu export --once
-EnvironmentFile=/etc/intellinetpdu/export.env
+ExecStart=/usr/local/bin/intellinetpdu export --once --config %d/config.toml
+# %d is the credentials directory. The file is private to this service and read-only.
+LoadCredential=config.toml:/etc/intellinetpdu/config.toml
+EnvironmentFile=-/etc/intellinetpdu/export.env
 # Worst case: four 10 s PDU requests plus one 10 s push, with margin. `--once` polls
 # all PDUs at once and refuses more than 32, so this holds for any valid config.
 # The timer will not start a new run while this one is still active.
 TimeoutStartSec=90
 
-# Optional collector token. Create the file as root, mode 0600, then uncomment:
-#LoadCredential=otlp-token:/etc/intellinetpdu/otlp-token
-#Environment=INTELLINETPDU_OTLP_TOKEN_FILE=%d/otlp-token
-
-# For several PDUs, add `--config /etc/intellinetpdu/pdus.toml` to ExecStart and
-# load each password_file named there:
+# Passwords and the collector token can sit in config.toml. To keep one in its own file,
+# name it with password_file or token_file there (relative names are read from the
+# credentials directory), create it as root with mode 0600, and load it:
 #LoadCredential=rack2-password:/etc/intellinetpdu/rack2-password
+#LoadCredential=otlp-token:/etc/intellinetpdu/otlp-token
 
 # Sandbox. The exporter needs no privileges, no devices and no writable files.
 DynamicUser=yes

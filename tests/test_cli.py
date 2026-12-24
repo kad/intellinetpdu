@@ -1,5 +1,6 @@
 """Command line interface, run against the fake PDU."""
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -219,3 +220,204 @@ def test_reading_status_needs_only_the_url(fake_pdu, monkeypatch, command):
     monkeypatch.delenv("INTELLINETPDU_PASSWORD")
     assert main([command]) == 0
     assert fake_pdu.requests == ["/status.xml"]
+
+
+# --- config file -------------------------------------------------------------------------
+
+
+@pytest.fixture
+def config_file(fake_pdu, tmp_path):
+    """Two configured PDUs: `down` cannot be reached, `lab` is the fake PDU."""
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[[pdu]]\nname = "down"\nurl = "http://127.0.0.1:1"\n\n'
+        f'[[pdu]]\nname = "lab"\nurl = "{fake_pdu.url}"\n'
+        f'username = "{USERNAME}"\npassword = "{PASSWORD}"\n'
+    )
+    path.chmod(0o600)
+    return str(path)
+
+
+def usage_error(argv, capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        main(argv)
+    assert exit_info.value.code == 2
+    return capsys.readouterr().err
+
+
+@pytest.fixture
+def no_environment_pdu(cli_environment, monkeypatch):
+    for name in ("URL", "USERNAME", "PASSWORD"):
+        monkeypatch.delenv(f"INTELLINETPDU_{name}")
+
+
+@pytest.mark.usefixtures("no_environment_pdu")
+def test_pdu_flag_selects_a_configured_pdu(fake_pdu, config_file, capsys):
+    assert main(["-c", config_file, "-p", "lab", "on", "4"]) == 0
+    assert len(fake_pdu.requests) == 1
+    assert capsys.readouterr().out == "Sent 'on' for outlet(s) 4.\n"
+
+
+@pytest.mark.usefixtures("no_environment_pdu")
+def test_long_flags_and_default_file_location(fake_pdu, config_file, capsys):
+    home = Path(os.environ["HOME"]) / ".config" / "intellinetpdu"
+    home.mkdir(parents=True)
+    (home / "config.toml").write_text(Path(config_file).read_text())
+    (home / "config.toml").chmod(0o600)
+    assert main(["--pdu", "lab", "sensors"]) == 0
+    assert "Alarm:        normal" in capsys.readouterr().out
+
+
+@pytest.mark.usefixtures("no_environment_pdu")
+def test_the_only_configured_pdu_is_the_default(fake_pdu, tmp_path, capsys):
+    path = tmp_path / "one.toml"
+    path.write_text(f'[[pdu]]\nname = "lab"\nurl = "{fake_pdu.url}"\n')
+    assert main(["-c", str(path), "sensors"]) == 0
+    assert "Alarm:        normal" in capsys.readouterr().out
+
+
+@pytest.mark.usefixtures("no_environment_pdu")
+def test_several_pdus_need_a_choice(fake_pdu, config_file, capsys):
+    error = usage_error(["-c", config_file, "outlets"], capsys)
+    assert "down" in error and "lab" in error and "--pdu" in error
+    assert fake_pdu.requests == []
+
+
+@pytest.mark.usefixtures("no_environment_pdu")
+def test_unknown_pdu_lists_the_names(config_file, capsys):
+    error = usage_error(["-c", config_file, "-p", "nope", "outlets"], capsys)
+    assert "nope" in error and "down" in error and "lab" in error
+
+
+def test_pdu_and_url_conflict(fake_pdu, config_file, capsys):
+    usage_error(["-c", config_file, "-p", "lab", "-u", fake_pdu.url, "outlets"], capsys)
+    assert fake_pdu.requests == []
+
+
+def test_pdu_needs_a_config_file(capsys):
+    assert "--pdu" in usage_error(["-p", "lab", "outlets"], capsys)
+
+
+@pytest.mark.usefixtures("no_environment_pdu")
+def test_a_pdu_without_credentials_cannot_be_switched(fake_pdu, config_file, capsys):
+    error = usage_error(["-c", config_file, "-p", "down", "on", "4"], capsys)
+    assert "down" in error and "username" in error
+
+
+def test_stray_environment_credentials_do_not_override_a_configured_pdu(
+    fake_pdu, config_file, monkeypatch
+):
+    monkeypatch.setenv("INTELLINETPDU_PASSWORD", WRONG_PASSWORD)
+    assert main(["-c", config_file, "-p", "lab", "on", "4"]) == 0
+
+
+def test_url_flag_takes_credentials_from_the_environment_only(
+    fake_pdu, config_file, monkeypatch, capsys
+):
+    assert main(["-c", config_file, "-u", fake_pdu.url, "on", "4"]) == 0
+    monkeypatch.delenv("INTELLINETPDU_USERNAME")
+    error = usage_error(["-c", config_file, "-u", fake_pdu.url, "on", "4"], capsys)
+    assert "INTELLINETPDU_USERNAME" in error
+
+
+def test_environment_url_beats_the_default_files_pdu(fake_pdu, capsys):
+    directory = Path(os.environ["HOME"]) / ".config" / "intellinetpdu"
+    directory.mkdir(parents=True)
+    (directory / "config.toml").write_text('[[pdu]]\nname = "down"\nurl = "http://127.0.0.1:1"\n')
+    assert main(["sensors"]) == 0
+    assert "Alarm:        normal" in capsys.readouterr().out
+
+
+@pytest.mark.usefixtures("no_environment_pdu")
+def test_loose_config_warns_without_the_password(config_file, capsys):
+    os.chmod(config_file, 0o644)
+    assert main(["-c", config_file, "-p", "lab", "sensors"]) == 0
+    err = capsys.readouterr().err
+    assert f"chmod 600 {config_file}" in err
+    assert PASSWORD not in err
+
+
+@pytest.mark.usefixtures("no_environment_pdu")
+def test_private_config_does_not_warn(config_file, capsys):
+    assert main(["-c", config_file, "-p", "lab", "sensors"]) == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_bad_config_is_a_usage_error(tmp_path, capsys):
+    path = tmp_path / "bad.toml"
+    path.write_text("not = [ toml")
+    assert "bad.toml" in usage_error(["-c", str(path), "sensors"], capsys)
+
+
+def test_short_flags_for_url_and_env_file(fake_pdu, monkeypatch, tmp_path, capsys):
+    monkeypatch.delenv("INTELLINETPDU_URL")
+    assert main(["-u", fake_pdu.url, "sensors"]) == 0
+    (tmp_path / "e.env").write_text(f"INTELLINETPDU_URL={fake_pdu.url}\n")
+    assert main(["-e", str(tmp_path / "e.env"), "sensors"]) == 0
+
+
+# --- review fixes ---------------------------------------------------------------------------
+
+
+def test_explicit_config_beats_the_environment_url(fake_pdu, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("INTELLINETPDU_URL", "http://127.0.0.1:1")
+    path = tmp_path / "lab.toml"
+    path.write_text(f'[[pdu]]\nname = "lab"\nurl = "{fake_pdu.url}"\n')
+    assert main(["-c", str(path), "sensors"]) == 0
+    assert "Alarm:        normal" in capsys.readouterr().out
+
+
+def test_explicit_config_with_several_pdus_still_needs_a_choice(config_file, capsys):
+    assert "--pdu" in usage_error(["-c", config_file, "outlets"], capsys)
+
+
+@pytest.mark.usefixtures("no_environment_pdu")
+def test_selectors_may_follow_the_command(fake_pdu, config_file, capsys):
+    assert main(["on", "4", "--pdu", "lab", "--config", config_file]) == 0
+    assert main(["sensors", "-u", fake_pdu.url]) == 0
+
+
+def test_pdu_does_not_apply_to_export(fake_pdu, config_file, capsys):
+    error = usage_error(["-p", "lab", "-c", config_file, "export", "--once"], capsys)
+    assert "--pdu" in error and "export" in error
+    assert fake_pdu.requests == []
+
+
+def test_an_empty_pdu_name_is_rejected(config_file, capsys):
+    error = usage_error(["-c", config_file, "-p", "", "outlets"], capsys)
+    assert "''" in error and "lab" in error
+
+
+def test_an_empty_pdu_name_is_rejected_by_export_too(config_file, capsys):
+    assert "--pdu" in usage_error(["-c", config_file, "-p", "", "export", "--once"], capsys)
+
+
+def test_an_empty_config_path_is_an_error(capsys):
+    usage_error(["-c", "", "sensors"], capsys)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--url", "", "on", "4"],
+        ["on", "4", "-u", ""],
+        ["--url", "", "-p", "lab", "on", "4"],
+        ["--url", "", "export", "--once"],
+        ["export", "--once", "--mqtt", ""],
+        ["export", "--listen", ""],
+    ],
+)
+def test_empty_flag_values_are_rejected(fake_pdu, config_file, capsys, argv):
+    error = usage_error(["-c", config_file, *argv], capsys)
+    assert "must not be empty" in error
+    assert fake_pdu.requests == []
+
+
+@pytest.mark.parametrize("flags", [[], ["-e", "my.env"]])
+def test_an_env_file_url_does_not_override_an_explicit_config(fake_pdu, tmp_path, flags, capsys):
+    (tmp_path / (flags[1] if flags else ".env")).write_text(
+        "INTELLINETPDU_URL=http://127.0.0.1:1\n"
+    )
+    path = tmp_path / "lab.toml"
+    path.write_text(f'[[pdu]]\nname = "lab"\nurl = "{fake_pdu.url}"\n')
+    assert main([*flags, "-c", str(path), "sensors"]) == 0

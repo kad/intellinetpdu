@@ -18,9 +18,9 @@ ENV PATH=/opt/intellinetpdu/bin:$PATH PYTHONUNBUFFERED=1
 LABEL org.opencontainers.image.licenses="MIT"
 # The mount point for the config file, so a bind mount never has to create it.
 RUN mkdir -p /etc/intellinetpdu
-USER 10001:10001
+USER 1000:1000
 EXPOSE 16368
 # Bypasses HTTP_PROXY: the check is for this container only.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s CMD ["python", "-c", "import urllib.request as u; u.build_opener(u.ProxyHandler({})).open('http://127.0.0.1:16368/health', timeout=5)"]
 ENTRYPOINT ["intellinetpdu"]
-CMD ["export", "--config", "/etc/intellinetpdu/pdus.toml", "--listen", "0.0.0.0:16368"]
+CMD ["export", "--config", "/etc/intellinetpdu/config.toml", "--listen", "0.0.0.0:16368"]

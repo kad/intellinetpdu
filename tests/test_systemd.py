@@ -96,3 +96,27 @@ def test_env_example_is_not_ignored_by_git():
 def test_examples_use_no_private_addresses():
     for path in UNITS.glob("*.example"):
         assert not re.search(r"\b(10|192\.168)\.\d+\.\d+", path.read_text()), path
+
+
+@pytest.mark.parametrize("service", SERVICES)
+def test_units_read_the_config_through_a_credential(service):
+    text = (UNITS / service).read_text()
+    lines = text.splitlines()
+    assert "LoadCredential=config.toml:/etc/intellinetpdu/config.toml" in lines
+    (start,) = [line for line in lines if line.startswith("ExecStart=")]
+    assert "--config %d/config.toml" in start
+    assert "pdus.toml" not in text
+    assert "EnvironmentFile=-/etc/intellinetpdu/export.env" in lines
+
+
+def test_config_example_loads_with_its_credentials(tmp_path):
+    from intellinetpdu import userconfig
+
+    (tmp_path / "rack2-password").write_text("x")
+    config = tmp_path / "config.toml"
+    config.write_text((UNITS / "config.toml.example").read_text())
+    config.chmod(0o600)
+    loaded = userconfig.load(str(config), None)
+    assert [target.name for target in loaded.targets] == ["rack1", "rack2"]
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT" in loaded.settings
+    assert loaded.warning is None

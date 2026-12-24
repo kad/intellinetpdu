@@ -1,0 +1,33 @@
+# Install as /etc/intellinetpdu/config.toml (root, mode 0600).
+# The units copy it into the service's private credentials directory, so inline passwords
+# stay private. Relative password_file and token_file names are looked up in that same
+# directory: add a LoadCredential= line to the unit for each one you use.
+# All options: config.example.toml in the source repository.
+
+[[pdu]]
+name = "rack1"
+url = "http://pdu1.example.com"
+
+[[pdu]]
+name = "rack2"
+url = "http://pdu2.example.com"
+# Optional: adds the PDU's MAC, model and firmware to the data.
+username = "monitor"
+password = "<YOUR_PASSWORD>"
+# Or keep it in its own file: password_file = "rack2-password", and in the unit
+# LoadCredential=rack2-password:/etc/intellinetpdu/rack2-password
+
+# Push to an OpenTelemetry collector. For Prometheus scraping only, remove this table
+# (the exporter service still serves /metrics). The push timer needs it.
+[otlp]
+endpoint = "https://collector.example.com:4318"
+# token = "<YOUR_TOKEN>"   # or token_file = "otlp-token" with LoadCredential=otlp-token:/etc/intellinetpdu/otlp-token
+
+# Publish to Home Assistant over MQTT instead of, or as well as, the collector.
+# [mqtt]
+# url = "mqtt://broker.lan:1883"
+# username = "homeassistant"
+# password = "<YOUR_PASSWORD>"
+
+# [export]
+# interval = 30   # seconds; the exporter service only

@@ -3,7 +3,6 @@
 import argparse
 import contextlib
 import logging
-import os
 import signal
 import sys
 import threading
@@ -12,7 +11,8 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from typing import NoReturn
 
-from .config import ConfigError, load_targets, mqtt_settings, otlp_settings, single_target
+from ..userconfig import UserConfig
+from .config import ConfigError, mqtt_settings, otlp_settings, single_target
 from .mqtt import MqttPublisher, check_unique_node_ids
 from .poller import Poller
 from .server import make_server, parse_listen
@@ -36,21 +36,32 @@ def _interval(text: str) -> float:
     return seconds
 
 
+def non_empty(text: str) -> str:
+    """An empty flag value must not fall back to the environment or the config file."""
+    if not text:
+        raise argparse.ArgumentTypeError("must not be empty")
+    return text
+
+
 def add_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--config", metavar="PATH", help="TOML file listing several PDUs")
     parser.add_argument("--once", action="store_true", help="read and push once, then exit")
     parser.add_argument(
+        "-i",
         "--interval",
         type=_interval,
         metavar="SECONDS",
         help=f"time between reads (default: {DEFAULT_INTERVAL:g})",
     )
     parser.add_argument(
+        "-m",
         "--mqtt",
+        type=non_empty,
         metavar="URL",
         help="publish to an MQTT broker for Home Assistant (mqtt[s]://host)",
     )
-    parser.add_argument("--listen", metavar="HOST:PORT", help="serve /metrics and /health")
+    parser.add_argument(
+        "-l", "--listen", type=non_empty, metavar="HOST:PORT", help="serve /metrics and /health"
+    )
     parser.add_argument(
         "-v",
         "--verbose",
@@ -115,18 +126,23 @@ def _serve(pollers: list[Poller], server) -> None:
 def run(
     args: argparse.Namespace,
     settings: Mapping[str, str],
+    config: UserConfig | None,
     url: str | None,
     username: str | None,
     password: str | None,
     error: Callable[[str], NoReturn],
 ) -> int:
-    """`url` and the credentials are for a single PDU; --config replaces them."""
+    """`url` and the credentials are for a single PDU; PDUs in --config replace them."""
     if args.once and args.listen:
         error("--once cannot be combined with --listen")
     if args.once and args.interval is not None:
         error("--once cannot be combined with --interval")
-    if args.config and args.url:
+    pdus = config.targets if config else []
+    if args.config and pdus and args.url:
         error("--config cannot be combined with --url")
+    # The file's values only fill in what the flags left out. --once never serves or loops.
+    listen = args.listen or (config.listen if config and not args.once else None)
+    interval = args.interval or (config.interval if config else None) or DEFAULT_INTERVAL
 
     name = settings.get(LOG_LEVEL_VARIABLE, "info").strip().lower() or "info"
     if name not in LOG_LEVELS:
@@ -135,12 +151,14 @@ def run(
 
     with _logging_to_stderr(level):
         try:
-            if args.config:
-                targets = load_targets(args.config, os.environ.get("CREDENTIALS_DIRECTORY"))
-            else:
-                if not url:
-                    error("INTELLINETPDU_URL is not set")
+            # PDUs from an explicit --config win over INTELLINETPDU_URL; the default file's
+            # PDUs do not.
+            if pdus and (args.config or not url):
+                targets = pdus
+            elif url:
                 targets = [single_target(url, username, password)]
+            else:
+                error("no PDU configured: set INTELLINETPDU_URL or add [[pdu]] to a config file")
             otlp = otlp_settings(settings)
             mqtt = mqtt_settings(settings, args.mqtt)
             if mqtt:
@@ -149,13 +167,12 @@ def run(
             error(str(problem))
         if args.once and len(targets) > ONCE_LIMIT:
             error(f"--once handles at most {ONCE_LIMIT} PDUs; run without --once for more")
-        if otlp is None and mqtt is None and (args.once or not args.listen):
+        if otlp is None and mqtt is None and (args.once or not listen):
             error(
                 "nothing to do: set OTEL_EXPORTER_OTLP_ENDPOINT or --mqtt"
                 + ("" if args.once else " or --listen")
             )
 
-        interval = args.interval or DEFAULT_INTERVAL
         publisher = MqttPublisher(mqtt) if mqtt else None
         if publisher and not publisher.start():
             problem = (
@@ -176,11 +193,11 @@ def run(
                     results = list(pool.map(Poller.poll_once, pollers))
                 return 0 if all(results) else 1
             server = None
-            if args.listen:
+            if listen:
                 try:
-                    server = make_server(*parse_listen(args.listen), pollers)
+                    server = make_server(*parse_listen(listen), pollers)
                 except (ValueError, OSError) as problem:
-                    error(f"cannot listen on {args.listen}: {problem}")
+                    error(f"cannot listen on {listen}: {problem}")
             _serve(pollers, server)
             return 0
         finally:

@@ -4,12 +4,14 @@ import os
 import secrets
 import signal
 import threading
+from pathlib import Path
 from typing import ClassVar
 
 import pytest
 from conftest import PASSWORD, USERNAME
 
 from intellinetpdu.cli import main
+from intellinetpdu.export import command
 
 
 @pytest.fixture(autouse=True)
@@ -272,3 +274,141 @@ def test_startup_warning_when_broker_is_silent(monkeypatch, fake_mqtt, capsys):
     monkeypatch.setattr(fake_mqtt, "start", lambda self, wait=3.0: False)
     main(["export", "--once", "--mqtt", "mqtt://broker.lan"])
     assert "not reachable" in capsys.readouterr().err
+
+
+# --- config file -------------------------------------------------------------------------
+
+
+@pytest.fixture
+def user_config(fake_pdu, fake_collector, monkeypatch):
+    """Write the default config file; the environment then names neither PDU nor collector."""
+    monkeypatch.delenv("INTELLINETPDU_URL")
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+
+    def write(text, mode=0o600):
+        directory = Path(os.environ["HOME"]) / ".config" / "intellinetpdu"
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / "config.toml"
+        path.write_text(text)
+        path.chmod(mode)
+        return str(path)
+
+    return write
+
+
+def pdu_table(fake_pdu):
+    return f'[[pdu]]\nname = "lab"\nurl = "{fake_pdu.url}"\n'
+
+
+def otlp_table(fake_collector):
+    return f'[otlp]\nendpoint = "{fake_collector.url}"\n'
+
+
+def test_a_bare_export_runs_from_the_default_config(fake_pdu, fake_collector, user_config):
+    user_config(pdu_table(fake_pdu) + otlp_table(fake_collector))
+    assert main(["export", "--once"]) == 0
+    assert len(fake_collector.requests) == 1
+
+
+def test_config_option_after_the_command_name(fake_pdu, fake_collector, tmp_path, user_config):
+    path = tmp_path / "other.toml"
+    path.write_text(pdu_table(fake_pdu) + otlp_table(fake_collector))
+    assert main(["export", "--once", "-c", str(path)]) == 0
+    assert main(["-c", str(path), "export", "--once"]) == 0
+
+
+def test_once_ignores_listen_and_interval_from_the_file(fake_pdu, fake_collector, user_config):
+    user_config(
+        pdu_table(fake_pdu)
+        + otlp_table(fake_collector)
+        + '[export]\nlisten = "127.0.0.1:0"\ninterval = 60\n'
+    )
+    assert main(["export", "--once"]) == 0
+
+
+def run_until_sigterm(argv, monkeypatch):
+    created = []
+    real = command.Poller
+    monkeypatch.setattr(command, "Poller", lambda *a, **k: created.append(a[2]) or real(*a, **k))
+    threading.Timer(0.6, os.kill, (os.getpid(), signal.SIGTERM)).start()
+    assert main(argv) == 0
+    return created
+
+
+def test_interval_and_listen_from_the_file_apply(
+    fake_pdu, fake_collector, user_config, monkeypatch, capsys
+):
+    user_config(
+        pdu_table(fake_pdu)
+        + otlp_table(fake_collector)
+        + '[export]\nlisten = "127.0.0.1:0"\ninterval = 60\n'
+    )
+    assert run_until_sigterm(["export"], monkeypatch) == [60.0]
+    assert "listening on 127.0.0.1" in capsys.readouterr().err
+
+
+def test_flags_beat_the_file(fake_pdu, fake_collector, user_config, monkeypatch):
+    user_config(pdu_table(fake_pdu) + otlp_table(fake_collector) + "[export]\ninterval = 60\n")
+    assert run_until_sigterm(["export", "-i", "7"], monkeypatch) == [7.0]
+
+
+def test_mqtt_section_enables_publishing(fake_pdu, user_config, fake_mqtt):
+    user_config(pdu_table(fake_pdu) + '[mqtt]\nurl = "mqtt://file.lan"\n')
+    assert main(["export", "--once"]) == 0
+    assert fake_mqtt.instances[0].settings.host == "file.lan"
+
+
+def test_nothing_to_do_is_judged_after_merging(fake_pdu, user_config, capsys):
+    user_config(pdu_table(fake_pdu))
+    assert "nothing to do" in usage_error(["export", "--once"], capsys)
+
+
+def test_no_pdu_anywhere(fake_collector, user_config, capsys):
+    user_config(otlp_table(fake_collector))
+    error = usage_error(["export", "--once"], capsys)
+    assert "no PDU configured" in error and "INTELLINETPDU_URL" in error
+
+
+def test_settings_only_config_with_an_environment_url(
+    fake_pdu, fake_collector, user_config, monkeypatch
+):
+    monkeypatch.setenv("INTELLINETPDU_URL", fake_pdu.url)
+    user_config(otlp_table(fake_collector))
+    assert main(["export", "--once"]) == 0
+    assert len(fake_collector.requests) == 1
+
+
+def test_explicit_settings_only_config_may_be_combined_with_url(
+    fake_pdu, fake_collector, tmp_path, monkeypatch
+):
+    path = tmp_path / "settings.toml"
+    path.write_text(otlp_table(fake_collector))
+    assert main(["-u", fake_pdu.url, "-c", str(path), "export", "--once"]) == 0
+
+
+def test_environment_url_beats_the_default_files_pdus(
+    fake_pdu, fake_collector, user_config, monkeypatch
+):
+    monkeypatch.setenv("INTELLINETPDU_URL", fake_pdu.url)
+    user_config('[[pdu]]\nname = "down"\nurl = "http://127.0.0.1:1"\n' + otlp_table(fake_collector))
+    assert main(["export", "--once"]) == 0
+
+
+def test_loose_default_config_warns(fake_pdu, fake_collector, user_config, capsys):
+    secret = secrets.token_hex(8)
+    text = pdu_table(fake_pdu) + f'username = "u"\npassword = "{secret}"\n'
+    user_config(text + otlp_table(fake_collector), mode=0o644)
+    assert main(["export", "--once"]) == 0
+    err = capsys.readouterr().err
+    assert "chmod 600" in err and secret not in err
+
+
+def test_mqtt_flag_drops_the_files_broker_credentials(fake_pdu, user_config, fake_mqtt):
+    secret = secrets.token_hex(8)
+    user_config(
+        pdu_table(fake_pdu)
+        + f'[mqtt]\nurl = "mqtt://file.lan"\nusername = "u"\npassword = "{secret}"\n',
+    )
+    assert main(["export", "--once", "--mqtt", "mqtt://flag.lan"]) == 0
+    settings = fake_mqtt.instances[0].settings
+    assert (settings.host, settings.username, settings.password) == ("flag.lan", None, None)

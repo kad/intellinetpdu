@@ -1,0 +1,25 @@
+# Mounted by compose.yaml as /etc/intellinetpdu/config.toml. See ../config.example.toml for
+# every option. Passwords go in files (docker secrets), not here: the container's user
+# can read this file, and a file with inline passwords that others can read triggers a warning.
+
+[[pdu]]
+name = "rack1"
+url = "http://pdu1.example.com"
+
+[[pdu]]
+name = "rack2"
+url = "http://pdu2.example.com"
+# Optional, adds the PDU's MAC, model and firmware to the data.
+# username = "monitor"
+# password_file = "/run/secrets/rack2_password"
+
+# Push to an OpenTelemetry collector (optional; /metrics is served either way).
+# [otlp]
+# endpoint = "https://collector.example.com:4318"
+# token_file = "/run/secrets/otlp_token"
+
+# Publish to Home Assistant (optional).
+# [mqtt]
+# url = "mqtts://broker.example.com"
+# username = "homeassistant"
+# password_file = "/run/secrets/mqtt_password"
