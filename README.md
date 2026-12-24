@@ -361,6 +361,21 @@ docker run -v ./examples/config.toml:/etc/intellinetpdu/config.toml:ro \
   -p 127.0.0.1:16368:16368 intellinetpdu:local
 ```
 
+With rootless podman you can run the container as your own user and mount your own
+config file, even one with mode 0600 and inline passwords. `keep-id` maps your user to
+the image's UID 1000:
+
+```sh
+podman run --userns=keep-id:uid=1000,gid=1000 --http-proxy=false \
+  -v ~/.config/intellinetpdu/config.toml:/etc/intellinetpdu/config.toml:ro,Z \
+  -p 127.0.0.1:16368:16368 ghcr.io/kad/intellinetpdu:latest
+```
+
+`:Z` relabels the file for SELinux. `--http-proxy=false` stops podman passing your
+shell's proxy variables in, which would also apply to requests to the PDU; drop it if the
+container needs the proxy. Files named by a relative `password_file` or `token_file`
+need their own `-v` into `/etc/intellinetpdu/`.
+
 `compose.yaml` is a locked-down example. Edit `examples/config.toml`, which holds the
 PDUs and, if you want them, `[otlp]` and `[mqtt]`, then:
 
@@ -382,6 +397,52 @@ directory only you can enter.
 On SELinux systems, `compose.yaml` labels the example files it mounts as shared container
 content (`:z`). Secret files are not labelled for you; run
 `chcon -t container_file_t examples/secrets/*` once.
+
+### Podman as a systemd user service (Quadlet)
+
+With podman 4.4 or newer, systemd can run the container for your user without root. Put
+your settings in `~/.config/intellinetpdu/config.toml` (the file must exist), then create
+`~/.config/containers/systemd/intellinetpdu.container`:
+
+```ini
+[Unit]
+Description=Intellinet PDU metrics exporter
+
+[Container]
+Image=ghcr.io/kad/intellinetpdu:latest
+UserNS=keep-id:uid=1000,gid=1000
+Volume=%h/.config/intellinetpdu/config.toml:/etc/intellinetpdu/config.toml:ro,Z
+PublishPort=127.0.0.1:16368:16368
+ReadOnly=true
+DropCapability=all
+NoNewPrivileges=true
+# Keeps proxy variables away from PDU requests; remove if the container needs the proxy.
+PodmanArgs=--http-proxy=false
+
+[Service]
+Restart=on-failure
+# Exit status 2 is a configuration error.
+RestartPreventExitStatus=2
+# The first start pulls the image.
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target
+```
+
+systemd generates `intellinetpdu.service` from that file:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user start intellinetpdu.service
+systemctl --user status intellinetpdu.service
+journalctl --user -u intellinetpdu.service
+```
+
+Don't run `systemctl --user enable`: generated units can't be enabled, and the
+`[Install]` section already starts it with your user session. To start it at boot and keep
+it running after you log out, run `loginctl enable-linger` once. After editing the config,
+`systemctl --user restart intellinetpdu.service`.
 
 ## Standalone executable
 
