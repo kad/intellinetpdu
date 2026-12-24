@@ -7,7 +7,7 @@ DIST ?= dist
 BUILD ?= build
 PYZ = $(DIST)/intellinetpdu-$(VERSION).pyz
 BUNDLE = intellinetpdu-$(VERSION)-linux-systemd
-.PHONY: help install test lint format check build zipapp systemd-tarball image verify-units tool-install clean
+.PHONY: help install test lint format check build zipapp systemd-tarball image verify-units tool-install release-prep clean
 
 help:  ## Show this help
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
@@ -49,7 +49,8 @@ systemd-tarball: zipapp  ## Build the Linux systemd bundle in dist/
 	rm -rf $(BUILD)/$(BUNDLE)
 	mkdir -p $(BUILD)/$(BUNDLE)
 	cp $(PYZ) LICENSE contrib/systemd/* $(BUILD)/$(BUNDLE)/
-	tar -C $(BUILD) --owner=0 --group=0 --numeric-owner -czf $(DIST)/$(BUNDLE).tar.gz $(BUNDLE)
+	# macOS tar would otherwise add a ._ file beside every file.
+	COPYFILE_DISABLE=1 tar -C $(BUILD) --owner=0 --group=0 --numeric-owner -czf $(DIST)/$(BUNDLE).tar.gz $(BUNDLE)
 
 image:  ## Build the container image (CONTAINER=podman works too)
 	$(CONTAINER) build $(IMAGE_FLAGS) -t intellinetpdu:local .
@@ -59,6 +60,19 @@ verify-units:  ## Check the systemd units
 
 tool-install:  ## Install the intellinetpdu command with uv tool
 	uv tool install --force --reinstall .
+
+release-prep:  ## Check, then bump the version: make release-prep BUMP=patch|minor|major
+	@case "$(BUMP)" in patch|minor|major) ;; \
+	  *) echo "usage: make release-prep BUMP=patch|minor|major" >&2; exit 1 ;; esac
+	@test -z "$$(git status --porcelain --untracked-files=no)" || \
+	  { echo "commit or stash your changes first" >&2; exit 1; }
+	$(MAKE) check
+	uv version --bump $(BUMP)
+	@v=$$(uv version --short) && printf '%s\n' \
+	  "" "Version is now $$v. Next:" \
+	  "  git commit -am 'Release $$v'    # then get it merged into main" \
+	  "  git tag v$$v                    # on the merged commit" \
+	  "  git push origin v$$v            # publishes the release and the image"
 
 clean:  ## Remove build output and caches
 	rm -rf build dist .pytest_cache .ruff_cache
