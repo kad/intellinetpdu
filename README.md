@@ -457,8 +457,11 @@ only against the fake PDU.
 
 ## Releasing
 
-1. Set `version` in `pyproject.toml`, run `uv lock`, and commit.
-2. Tag that commit `v<version>` and push the tag.
+1. Run `make release-prep BUMP=patch` (or `minor`, `major`). It needs a tree with no
+   uncommitted changes, runs `make check`, then updates the version in `pyproject.toml`
+   and `uv.lock`. It does not commit, tag or push.
+2. Commit, get the change into `main`, tag that commit `v<version>` and push the tag. The
+   command prints these steps.
 
 The release workflow checks that the tag matches the version, runs CI, creates a
 GitHub release with the wheel, sdist, zipapp, systemd bundle and `SHA256SUMS`,
