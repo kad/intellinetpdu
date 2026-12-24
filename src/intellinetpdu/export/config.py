@@ -51,16 +51,27 @@ class OtlpSettings:
     resource_attributes: dict[str, str]
 
 
-def _check_url(url: str, what: str) -> None:
+@dataclass(frozen=True)
+class MqttSettings:
+    host: str
+    port: int
+    tls: bool
+    username: str | None
+    password: str | None = field(repr=False)
+    discovery_prefix: str
+    topic_prefix: str
+
+
+def _check_url(url: str, what: str, schemes: tuple[str, ...] = ("http", "https")) -> None:
     try:
         parts = urlsplit(url)
-        valid = parts.scheme in ("http", "https") and bool(parts.hostname)
+        valid = parts.scheme in schemes and bool(parts.hostname)
         _ = parts.port  # raises if the port is not a number
     except ValueError:
         valid = False
     if not valid:
         # The URL itself is not quoted: it may contain a password.
-        raise ConfigError(f"{what} must be an http:// or https:// URL")
+        raise ConfigError(f"{what} must be an {' or '.join(f'{s}://' for s in schemes)} URL")
 
 
 def _read_secret(path: str, what: str) -> str:
@@ -179,3 +190,41 @@ def otlp_settings(settings: Mapping[str, str]) -> OtlpSettings | None:
     service_name = attributes.pop("service.name", SERVICE_NAME)
     service_name = settings.get("OTEL_SERVICE_NAME") or service_name
     return OtlpSettings(url, headers, timeout, service_name, attributes)
+
+
+def _topic_prefix(settings: Mapping[str, str], variable: str, default: str) -> str:
+    prefix = settings.get(variable) or default
+    if not prefix or prefix.startswith("/") or prefix.endswith("/") or re.search(r"[+#]", prefix):
+        raise ConfigError(f"{variable} must be a topic without '+', '#' or a leading/trailing '/'")
+    return prefix
+
+
+def mqtt_settings(settings: Mapping[str, str], url: str | None = None) -> MqttSettings | None:
+    """Read the INTELLINETPDU_MQTT_* variables. `url` (from --mqtt) wins. None: MQTT is off."""
+    url = url or settings.get("INTELLINETPDU_MQTT_URL")
+    if not url:
+        return None
+    _check_url(url, "the MQTT URL", ("mqtt", "mqtts"))
+    parts = urlsplit(url)
+    if parts.username or parts.password:
+        raise ConfigError("the MQTT URL must not contain credentials; use the USERNAME variable")
+    tls = parts.scheme == "mqtts"
+
+    username = settings.get("INTELLINETPDU_MQTT_USERNAME") or None
+    password = settings.get("INTELLINETPDU_MQTT_PASSWORD") or None
+    password_file = settings.get("INTELLINETPDU_MQTT_PASSWORD_FILE")
+    if password and password_file:
+        raise ConfigError("set only one of INTELLINETPDU_MQTT_PASSWORD and ..._PASSWORD_FILE")
+    if password_file:
+        password = _read_secret(password_file, "MQTT password file")
+    if bool(username) != bool(password):
+        raise ConfigError("INTELLINETPDU_MQTT_USERNAME and the MQTT password go together")
+    return MqttSettings(
+        parts.hostname,
+        parts.port or (8883 if tls else 1883),
+        tls,
+        username,
+        password,
+        _topic_prefix(settings, "INTELLINETPDU_MQTT_DISCOVERY_PREFIX", "homeassistant"),
+        _topic_prefix(settings, "INTELLINETPDU_MQTT_TOPIC_PREFIX", "intellinetpdu"),
+    )

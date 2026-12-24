@@ -1,6 +1,10 @@
 """The `export` command, run against the fake PDU and collector."""
 
+import os
 import secrets
+import signal
+import threading
+from typing import ClassVar
 
 import pytest
 from conftest import PASSWORD, USERNAME
@@ -164,3 +168,107 @@ def test_once_refuses_more_pdus_than_it_can_poll_in_time(fake_pdu, tmp_path, cap
 def test_once_accepts_the_limit(fake_pdu, fake_collector, tmp_path):
     config = write_config(tmp_path, *[fake_pdu.url] * 32)
     assert main(["export", "--once", "--config", config]) == 0
+
+
+class FakePublisher:
+    instances: ClassVar[list] = []
+
+    def __init__(self, settings, error=None):
+        self.settings = settings
+        self.error = error
+        self.started = self.closed = False
+        self.refusal = None
+        self.statuses = []
+        FakePublisher.instances.append(self)
+
+    def start(self, wait=3.0):
+        self.started = True
+        return True
+
+    def publish_status(self, name, status, identity):
+        self.statuses.append(name)
+        return self.error
+
+    def publish_unavailable(self, name):
+        return self.error
+
+    def close(self, timeout=3.0):
+        self.closed = True
+
+
+@pytest.fixture
+def fake_mqtt(monkeypatch):
+    FakePublisher.instances = []
+    monkeypatch.setattr("intellinetpdu.export.command.MqttPublisher", FakePublisher)
+    return FakePublisher
+
+
+def test_mqtt_alone_is_enough(monkeypatch, fake_mqtt):
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+    assert main(["export", "--once", "--mqtt", "mqtt://broker.lan"]) == 0
+    (publisher,) = fake_mqtt.instances
+    assert publisher.settings.host == "broker.lan"
+    assert (publisher.started, publisher.closed) == (True, True)
+    assert len(publisher.statuses) == 1
+
+
+def test_mqtt_from_environment(monkeypatch, fake_mqtt):
+    monkeypatch.setenv("INTELLINETPDU_MQTT_URL", "mqtt://env.lan")
+    assert main(["export", "--once"]) == 0
+    assert fake_mqtt.instances[0].settings.host == "env.lan"
+
+
+def test_nothing_to_do_mentions_mqtt(monkeypatch, capsys):
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+    assert "--mqtt" in usage_error(["export", "--once"], capsys)
+
+
+def test_once_fails_when_mqtt_publish_fails_and_still_closes(monkeypatch, fake_mqtt):
+    monkeypatch.setattr(
+        "intellinetpdu.export.command.MqttPublisher",
+        lambda settings: FakePublisher(settings, error="not connected"),
+    )
+    assert main(["export", "--once", "--mqtt", "mqtt://broker.lan"]) == 1
+    assert FakePublisher.instances[-1].closed is True
+
+
+def test_bad_mqtt_url_is_a_usage_error_without_the_secret(capsys):
+    secret = secrets.token_hex(8)
+    error = usage_error(["export", "--once", "--mqtt", f"http://u:{secret}@broker"], capsys)
+    assert "MQTT URL" in error and secret not in error
+
+
+def test_continuous_mode_publishes_and_closes_on_sigterm(monkeypatch, fake_mqtt):
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+    threading.Timer(0.6, os.kill, (os.getpid(), signal.SIGTERM)).start()
+    assert main(["export", "--mqtt", "mqtt://broker.lan"]) == 0
+    (publisher,) = fake_mqtt.instances
+    assert publisher.statuses and publisher.closed is True
+
+
+def test_colliding_home_assistant_ids_are_a_usage_error(fake_pdu, tmp_path, capsys):
+    path = tmp_path / "pdus.toml"
+    path.write_text(
+        f'[[pdu]]\nname = "rack.1"\nurl = "{fake_pdu.url}"\n'
+        f'[[pdu]]\nname = "rack_1"\nurl = "{fake_pdu.url}"\n'
+    )
+    error = usage_error(["export", "--once", "--config", str(path), "--mqtt", "mqtt://b"], capsys)
+    assert "rack.1" in error and "rack_1" in error
+    assert fake_pdu.requests == []
+
+
+def test_startup_warning_names_a_refusal(monkeypatch, fake_mqtt, capsys):
+    def refused(self, wait=3.0):
+        self.refusal = "Not authorized"
+        return False
+
+    monkeypatch.setattr(fake_mqtt, "start", refused)
+    main(["export", "--once", "--mqtt", "mqtt://broker.lan"])
+    err = capsys.readouterr().err
+    assert "Not authorized" in err and "not reachable" not in err
+
+
+def test_startup_warning_when_broker_is_silent(monkeypatch, fake_mqtt, capsys):
+    monkeypatch.setattr(fake_mqtt, "start", lambda self, wait=3.0: False)
+    main(["export", "--once", "--mqtt", "mqtt://broker.lan"])
+    assert "not reachable" in capsys.readouterr().err

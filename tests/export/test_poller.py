@@ -293,3 +293,58 @@ def test_wrong_password_costs_one_refused_request_per_poll(fake_pdu):
     poller = make(fake_pdu, password=WRONG_PASSWORD)
     poller.poll_once()
     assert len(fake_pdu.requests) == 2  # status.xml and one identity page
+
+
+class FakePublisher:
+    def __init__(self, error=None):
+        self.error = error
+        self.statuses = []
+        self.unavailable = []
+
+    def publish_status(self, name, status, identity):
+        self.statuses.append((name, status, identity))
+        return self.error
+
+    def publish_unavailable(self, name):
+        self.unavailable.append(name)
+        return self.error
+
+
+def make_with_mqtt(fake_pdu, publisher, collector=None):
+    target = Target("rack1", fake_pdu.url)
+    settings = otlp(collector.url) if collector else None
+    return Poller(target, settings, 30, mqtt=publisher)
+
+
+def test_good_poll_publishes_to_mqtt(fake_pdu):
+    publisher = FakePublisher()
+    poller = make_with_mqtt(fake_pdu, publisher)
+    assert poller.poll_once() is True
+    ((name, status, identity),) = publisher.statuses
+    assert (name, status.alarm, identity) == ("rack1", "normal", None)
+
+
+def test_failed_read_marks_unavailable_and_sends_no_state(fake_pdu):
+    fake_pdu.status_code = 500
+    publisher = FakePublisher()
+    poller = make_with_mqtt(fake_pdu, publisher)
+    assert poller.poll_once() is False
+    assert publisher.unavailable == ["rack1"] and publisher.statuses == []
+
+
+def test_mqtt_error_fails_the_poll_and_is_logged_on_change_only(fake_pdu, caplog):
+    publisher = FakePublisher("not connected")
+    poller = make_with_mqtt(fake_pdu, publisher)
+    with caplog.at_level(logging.INFO):
+        assert poller.poll_once() is False
+        assert poller.poll_once() is False
+        publisher.error = None
+        assert poller.poll_once() is True
+    assert [r.levelname for r in caplog.records] == ["WARNING", "INFO"]
+
+
+def test_mqtt_and_otlp_both_must_work(fake_pdu, fake_collector):
+    fake_collector.status_code = 500
+    poller = make_with_mqtt(fake_pdu, FakePublisher(), fake_collector)
+    assert poller.poll_once() is False
+    assert poller.snapshot.push_ok is False

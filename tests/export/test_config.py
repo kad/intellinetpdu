@@ -8,6 +8,7 @@ import pytest
 from intellinetpdu.export.config import (
     ConfigError,
     load_targets,
+    mqtt_settings,
     otlp_settings,
     single_target,
 )
@@ -202,3 +203,84 @@ def test_resource_variables():
     assert (both.service_name, both.resource_attributes) == ("x", {"a": "b"})
     assert otlp_settings(BASE | attributes).service_name == "z"
     assert otlp_settings(BASE).service_name == "intellinetpdu"
+
+
+# --- MQTT settings ---
+
+
+def test_mqtt_unset_is_none():
+    assert mqtt_settings({}) is None
+
+
+def test_mqtt_url_defaults():
+    plain = mqtt_settings({"INTELLINETPDU_MQTT_URL": "mqtt://broker.lan"})
+    assert (plain.host, plain.port, plain.tls) == ("broker.lan", 1883, False)
+    assert (plain.discovery_prefix, plain.topic_prefix) == ("homeassistant", "intellinetpdu")
+    assert (plain.username, plain.password) == (None, None)
+    secure = mqtt_settings({"INTELLINETPDU_MQTT_URL": "mqtts://broker.lan"})
+    assert (secure.port, secure.tls) == (8883, True)
+    assert mqtt_settings({"INTELLINETPDU_MQTT_URL": "mqtt://broker.lan:1884"}).port == 1884
+
+
+def test_mqtt_flag_beats_environment():
+    settings = {"INTELLINETPDU_MQTT_URL": "mqtt://env.lan"}
+    assert mqtt_settings(settings, "mqtt://flag.lan").host == "flag.lan"
+
+
+def test_mqtt_credentials_from_environment_and_file(tmp_path):
+    base = {"INTELLINETPDU_MQTT_URL": "mqtt://b", "INTELLINETPDU_MQTT_USERNAME": "ha"}
+    direct = mqtt_settings(base | {"INTELLINETPDU_MQTT_PASSWORD": SECRET})
+    assert (direct.username, direct.password) == ("ha", SECRET)
+    assert SECRET not in repr(direct)
+    path = tmp_path / "pw"
+    path.write_text(f"{SECRET}\n")
+    from_file = mqtt_settings(base | {"INTELLINETPDU_MQTT_PASSWORD_FILE": str(path)})
+    assert from_file.password == SECRET
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"INTELLINETPDU_MQTT_URL": "http://b"},
+        {"INTELLINETPDU_MQTT_URL": "mqtt://"},
+        {"INTELLINETPDU_MQTT_URL": "mqtt://b:notaport"},
+        {"INTELLINETPDU_MQTT_URL": "mqtt://[bad"},
+        {"INTELLINETPDU_MQTT_URL": f"mqtt://user:{SECRET}@b"},
+        {"INTELLINETPDU_MQTT_PASSWORD": SECRET},
+        {"INTELLINETPDU_MQTT_USERNAME": "ha"},
+        {
+            "INTELLINETPDU_MQTT_USERNAME": "ha",
+            "INTELLINETPDU_MQTT_PASSWORD": SECRET,
+            "INTELLINETPDU_MQTT_PASSWORD_FILE": "/nonexistent",
+        },
+        {"INTELLINETPDU_MQTT_USERNAME": "ha", "INTELLINETPDU_MQTT_PASSWORD_FILE": "/nonexistent"},
+        {"INTELLINETPDU_MQTT_TOPIC_PREFIX": "a/+"},
+        {"INTELLINETPDU_MQTT_TOPIC_PREFIX": "a#"},
+        {"INTELLINETPDU_MQTT_TOPIC_PREFIX": "/a"},
+        {"INTELLINETPDU_MQTT_DISCOVERY_PREFIX": "a/"},
+    ],
+)
+def test_mqtt_rejects(extra):
+    settings = {"INTELLINETPDU_MQTT_URL": "mqtt://b"} | extra
+    with pytest.raises(ConfigError) as error:
+        mqtt_settings(settings)
+    assert SECRET not in str(error.value)
+
+
+def test_mqtt_empty_password_file_is_rejected(tmp_path):
+    path = tmp_path / "pw"
+    path.write_text("\n")
+    settings = {
+        "INTELLINETPDU_MQTT_URL": "mqtt://b",
+        "INTELLINETPDU_MQTT_USERNAME": "ha",
+        "INTELLINETPDU_MQTT_PASSWORD_FILE": str(path),
+    }
+    with pytest.raises(ConfigError):
+        mqtt_settings(settings)
+
+
+@pytest.mark.parametrize("variable", ["TOPIC_PREFIX", "DISCOVERY_PREFIX"])
+def test_mqtt_empty_prefix_means_default(variable):
+    settings = {"INTELLINETPDU_MQTT_URL": "mqtt://b", f"INTELLINETPDU_MQTT_{variable}": ""}
+    found = mqtt_settings(settings)
+    assert (found.discovery_prefix, found.topic_prefix) == ("homeassistant", "intellinetpdu")

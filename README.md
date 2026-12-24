@@ -193,6 +193,68 @@ Each PDU is its own resource, and `host.*` describes the PDU.
 If your collector runs the `resourcedetection` processor, check that it does not
 overwrite `host.*` with the collector's own machine (`override: false`).
 
+### Home Assistant (MQTT)
+
+`--mqtt` publishes every reading to an MQTT broker and announces the PDU to
+Home Assistant with MQTT discovery, so it shows up as a device with no YAML.
+It is read-only: nothing here switches an outlet.
+
+```sh
+export INTELLINETPDU_MQTT_USERNAME=homeassistant
+export INTELLINETPDU_MQTT_PASSWORD_FILE=/path/to/mqtt-password
+intellinetpdu export --mqtt mqtt://broker.lan:1883     # or mqtts://
+```
+
+It can run next to, or instead of, the collector and `--listen` outputs.
+
+| Variable | Meaning |
+| --- | --- |
+| `INTELLINETPDU_MQTT_URL` | `mqtt://host[:1883]` or `mqtts://host[:8883]`; `--mqtt` overrides it |
+| `INTELLINETPDU_MQTT_USERNAME` | broker user; needs a password too |
+| `INTELLINETPDU_MQTT_PASSWORD`, `INTELLINETPDU_MQTT_PASSWORD_FILE` | the password, preferably from a file |
+| `INTELLINETPDU_MQTT_DISCOVERY_PREFIX` | default `homeassistant` |
+| `INTELLINETPDU_MQTT_TOPIC_PREFIX` | default `intellinetpdu` |
+
+The URL must not contain credentials. `mqtts://` checks the broker's certificate
+against the system CAs only: a broker with a self-signed certificate cannot be
+used yet. These settings are read from the environment or `.env`,
+not from the `--config` file.
+
+Each PDU becomes one device, named after its `name` in the config (or its host
+and port), with these entities. Characters other than letters, digits, `_` and
+`-` become `_` in Home Assistant's IDs, and names that would end up the same
+(`rack.1` and `rack_1`) are refused at start:
+
+- `Outlet 1` to `Outlet 8`: binary sensors, on or off
+- `Current`: total load in amps. The PDU reports nothing else about power: no
+  voltage, no per-outlet current and no energy, so this does not feed the Energy
+  dashboard.
+- `Temperature` and `Humidity`
+- `Alarm`: the PDU's alarm state, for example `normal` or `curwarning`
+
+Readings go to `<prefix>/<name>/state` as one retained JSON message. Entities
+become unavailable when the PDU cannot be read (`<prefix>/<name>/availability`)
+or when the exporter stops or loses the broker (`<prefix>/bridge/status`). At
+start the exporter waits up to 3 seconds for the broker, then keeps trying in
+the background; a failure is logged once. With `--once`, it exits 1 if a reading
+could not be published.
+
+A card for the dashboard:
+
+```yaml
+type: entities
+title: Rack PDU
+entities:
+  - sensor.rack1_current
+  - sensor.rack1_temperature
+  - sensor.rack1_humidity
+  - sensor.rack1_alarm
+  - binary_sensor.rack1_outlet_1
+  - binary_sensor.rack1_outlet_2
+```
+
+The entity IDs follow the PDU's `name`; check yours under Settings, Devices.
+
 ### Running under systemd
 
 `contrib/systemd/` has a long-running service, and a oneshot service with a
