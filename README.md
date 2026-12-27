@@ -265,7 +265,8 @@ overwrite `host.*` with the collector's own machine (`override: false`).
 
 `--mqtt` publishes every reading to an MQTT broker and announces the PDU to
 Home Assistant with MQTT discovery, so it shows up as a device with no YAML.
-It is read-only: nothing here switches an outlet.
+It only reads, unless you enable [outlet control](#switching-outlets-from-home-assistant)
+for a PDU.
 
 ```sh
 export INTELLINETPDU_MQTT_USERNAME=homeassistant
@@ -293,12 +294,17 @@ and port), with these entities. Characters other than letters, digits, `_` and
 `-` become `_` in Home Assistant's IDs, and names that would end up the same
 (`rack.1` and `rack_1`) are refused at start:
 
-- `Outlet 1` to `Outlet 8`: binary sensors, on or off
+- `Outlet 1` to `Outlet 8`: binary sensors, on or off. With the PDU password they are
+  named after the outlet names set on the device; entity IDs stay numbered
 - `Current`: total load in amps. The PDU reports nothing else about power: no
   voltage, no per-outlet current and no energy, so this does not feed the Energy
   dashboard.
 - `Temperature` and `Humidity`
 - `Alarm`: the PDU's alarm state, for example `normal` or `curwarning`
+- With the PDU password, diagnostic sensors: MAC address, firmware, and the current,
+  voltage, temperature and humidity limits configured on the device
+
+Outlet names are re-read every 5 minutes, the MAC address, firmware and limits hourly.
 
 Readings go to `<prefix>/<name>/state` as one retained JSON message. Entities
 become unavailable when the PDU cannot be read (`<prefix>/<name>/availability`)
@@ -306,6 +312,32 @@ or when the exporter stops or loses the broker (`<prefix>/bridge/status`). At
 start the exporter waits up to 3 seconds for the broker, then keeps trying in
 the background; a failure is logged once. With `--once`, it exits 1 if a reading
 could not be published.
+
+#### Switching outlets from Home Assistant
+
+Add `control = true` to a PDU in the [config file](#config-file). It needs that PDU's
+username and password, and cannot be set for a PDU given only by URL.
+
+```toml
+[[pdu]]
+name = "rack1"
+url = "http://pdu1.example.com"
+username = "admin"
+password_file = "rack1-password"
+control = true
+```
+
+Each outlet then also has a switch. It shows what the PDU reports, so it changes only
+after the PDU does: the outlet is read again about a second after a command and again
+after its on or off delay.
+
+**Anyone who can publish to your broker can then cut power.** Restrict
+`<prefix>/+/outlet/+/set` with broker ACLs so that only Home Assistant may publish
+there. The exporter ignores retained commands, drops a command it could not send within
+30 seconds, and never retries one. `--once` does not listen for commands.
+
+Switching has only been tested against a fake PDU. Try an outlet with nothing important
+plugged in first.
 
 A card for the dashboard:
 

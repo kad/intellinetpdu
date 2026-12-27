@@ -11,6 +11,7 @@ name = "rack1"                     # letters, digits, _ . -; use it as: intellin
 url = "http://pdu1.example.com"
 username = "admin"
 password = "<YOUR_PASSWORD>"
+# control = true                   # let Home Assistant (MQTT) switch this PDU's outlets
 
 [[pdu]]
 name = "rack2"

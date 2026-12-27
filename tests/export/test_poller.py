@@ -193,7 +193,7 @@ def test_run_survives_errors_and_stops(fake_pdu, monkeypatch):
 def test_stalled(fake_pdu, fake_collector, pushing):
     now = [1000.0]
     poller = make(fake_pdu, fake_collector if pushing else None, clock=lambda: now[0])
-    limit = 3 * 30 + 40 + (5 if pushing else 0)
+    limit = 3 * 30 + 60 + (5 if pushing else 0)
     assert not poller.stalled(1000 + limit)
     assert poller.stalled(1000 + limit + 1)
     now[0] = 2000.0
@@ -300,8 +300,10 @@ class FakePublisher:
         self.error = error
         self.statuses = []
         self.unavailable = []
+        self.features = []
 
-    def publish_status(self, name, status, identity):
+    def publish_status(self, name, status, identity, features=None):
+        self.features.append(features)
         self.statuses.append((name, status, identity))
         return self.error
 
@@ -348,3 +350,103 @@ def test_mqtt_and_otlp_both_must_work(fake_pdu, fake_collector):
     poller = make_with_mqtt(fake_pdu, FakePublisher(), fake_collector)
     assert poller.poll_once() is False
     assert poller.snapshot.push_ok is False
+
+
+def controlled(fake_pdu, password=PASSWORD, once=False, collector=None):
+    now = [1000.0]
+    publisher = FakePublisher()
+    target = Target("rack1", fake_pdu.url, USERNAME, password, control=True)
+    settings = otlp(collector.url) if collector else None
+    poller = Poller(target, settings, 30, clock=lambda: now[0], mqtt=publisher, once=once)
+    return poller, publisher, now
+
+
+def switches(fake_pdu):
+    return [r for r in fake_pdu.requests if r.startswith("/control_outlet.htm")]
+
+
+def test_names_read_every_five_minutes(fake_pdu):
+    poller, publisher, now = controlled(fake_pdu)
+    poller.poll_once()
+    poller.poll_once()
+    assert publisher.features[-1].names[0] == "Steckdose1"
+    assert publisher.features[-1].credentials is True
+    assert fake_pdu.requests.count("/config_PDU.htm") == 1
+    now[0] += 300
+    poller.poll_once()
+    assert fake_pdu.requests.count("/config_PDU.htm") == 2
+
+
+def test_failed_name_read_keeps_the_last_names(fake_pdu):
+    poller, publisher, now = controlled(fake_pdu)
+    poller.poll_once()
+    del fake_pdu.pages["config_PDU.htm"]
+    now[0] += 300
+    assert poller.poll_once() is True
+    assert publisher.features[-1].names[0] == "Steckdose1"
+
+
+@pytest.mark.parametrize(("once", "control"), [(False, True), (True, None)])
+def test_control_feature(fake_pdu, once, control):
+    poller, publisher, _ = controlled(fake_pdu, once=once)
+    poller.poll_once()
+    assert publisher.features[-1].control is control
+
+
+def test_command_switches_and_reads_back_without_pushing(fake_pdu, fake_collector):
+    poller, publisher, now = controlled(fake_pdu, collector=fake_collector)
+    poller.poll_once()
+    poller.command(2, False)
+    assert switches(fake_pdu) == []  # nothing happens on the MQTT thread
+    poller.handle_commands()
+    assert switches(fake_pdu) == ["/control_outlet.htm?outlet1=1&op=1&submit=Anwenden"]
+    # The off delay of outlet 2 is 6 s.
+    for at, reads in ((1000.5, 1), (1001, 2), (1006.5, 2), (1007, 3)):
+        now[0] = at
+        poller.read_back_due()
+        assert len(publisher.statuses) == reads
+    assert len(fake_collector.requests) == 1
+
+
+def test_stale_command_is_dropped(fake_pdu, caplog):
+    poller, _, now = controlled(fake_pdu)
+    poller.command(1, True)
+    now[0] += 31
+    poller.handle_commands()
+    assert switches(fake_pdu) == [] and "dropped" in caplog.text
+
+
+def test_refused_command_is_not_retried(fake_pdu, caplog):
+    poller, _, _ = controlled(fake_pdu, password=WRONG_PASSWORD)
+    poller.command(1, True)
+    poller.handle_commands()
+    poller.handle_commands()
+    assert len(switches(fake_pdu)) == 1
+    assert "AuthenticationError" in caplog.text and WRONG_PASSWORD not in caplog.text
+
+
+def test_stop_leaves_queued_commands_unsent(fake_pdu):
+    poller, _, _ = controlled(fake_pdu)
+    poller.command(1, True)
+    stop = threading.Event()
+    stop.set()
+    poller.handle_commands(stop)
+    assert switches(fake_pdu) == []
+
+
+def test_burst_is_sent_in_order_while_polling_continues(fake_pdu):
+    target = Target("rack1", fake_pdu.url, USERNAME, PASSWORD, control=True)
+    publisher = FakePublisher()
+    poller = Poller(target, None, 0.05, mqtt=publisher)
+    stop = threading.Event()
+    thread = threading.Thread(target=poller.run, args=(stop,))
+    thread.start()
+    try:
+        for outlet in range(1, 9):
+            poller.command(outlet, True)
+        wait_for(lambda: len(switches(fake_pdu)) == 8 and len(publisher.statuses) >= 3)
+    finally:  # a thread left running would keep pytest from exiting
+        stop.set()
+        thread.join(timeout=5)
+    assert [r.split("?outlet")[1][0] for r in switches(fake_pdu)] == list("01234567")
+    assert not thread.is_alive()

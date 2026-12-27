@@ -181,7 +181,13 @@ def run(
                 else "is not reachable yet"
             )
             log.warning("MQTT broker %s:%s %s; still trying", mqtt.host, mqtt.port, problem)
-        pollers = [Poller(target, otlp, interval, mqtt=publisher) for target in targets]
+        pollers = [
+            Poller(target, otlp, interval, mqtt=publisher, once=args.once) for target in targets
+        ]
+        if publisher and not args.once:  # --once would be gone before a command could arrive
+            for target, poller in zip(targets, pollers, strict=True):
+                if target.control:
+                    publisher.listen(target.name, poller.command)
         log.debug(
             "%d PDU(s), %s",
             len(pollers),

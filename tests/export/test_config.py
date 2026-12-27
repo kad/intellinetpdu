@@ -10,6 +10,7 @@ from intellinetpdu.export.config import (
     ConfigError,
     mqtt_settings,
     otlp_settings,
+    parse_pdus,
     single_target,
 )
 
@@ -337,3 +338,27 @@ def test_url_passwords_stay_out_of_reprs():
     url = f"http://user:{SECRET}@host.example.com"
     assert SECRET not in repr(single_target(url, None, None))
     assert SECRET not in repr(otlp_settings({"OTEL_EXPORTER_OTLP_ENDPOINT": url}))
+
+
+CONTROL_BASE = {"name": "r", "url": "http://pdu", "username": "u", "password": "p"}
+
+
+def test_control_defaults_off_and_can_be_enabled():
+    assert parse_pdus([CONTROL_BASE], "x", ".")[0].control is False
+    assert parse_pdus([CONTROL_BASE | {"control": True}], "x", ".")[0].control is True
+
+
+@pytest.mark.parametrize(
+    ("table", "message"),
+    [
+        (CONTROL_BASE | {"control": "true"}, "control must be true or false"),
+        (
+            {"name": "r", "url": "http://pdu", "control": True},
+            "control needs username and a password",
+        ),
+        (CONTROL_BASE | {"host_id": True}, "every value must be a string"),
+    ],
+)
+def test_control_rejected(table, message):
+    with pytest.raises(ConfigError, match=message):
+        parse_pdus([table], "x", ".")
