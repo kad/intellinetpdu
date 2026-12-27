@@ -173,7 +173,8 @@ def run(
                 + ("" if args.once else " or --listen")
             )
 
-        publisher = MqttPublisher(mqtt) if mqtt else None
+        commands = not args.once and any(target.control for target in targets)
+        publisher = MqttPublisher(mqtt, commands=commands) if mqtt else None
         if publisher and not publisher.start():
             problem = (
                 f"refused the connection ({publisher.refusal})"
