@@ -187,9 +187,7 @@ def discovery_messages(
             cleared.append(("switch", key))
     values = _diagnostic_values(identity)
     for key, title, unit in DIAGNOSTICS:
-        if not features.credentials:
-            cleared.append(("sensor", key))
-        elif key in values:
+        if key in values and features.credentials:
             sensor = {
                 "name": title,
                 "entity_category": "diagnostic",
@@ -198,6 +196,9 @@ def discovery_messages(
             if unit:
                 sensor["unit_of_measurement"] = unit
             entities.append(("sensor", key, sensor))
+        elif identity or not features.credentials:
+            # Gone for good, not merely unread yet: without an identity nothing is known.
+            cleared.append(("sensor", key))
 
     def config_topic(component: str, key: str) -> str:
         return f"{settings.discovery_prefix}/{component}/{node}/{key}/config"
