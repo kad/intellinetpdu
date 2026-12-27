@@ -555,3 +555,10 @@ def test_mqtt_5_is_used_only_to_receive_commands(commands, protocol):
 def test_listening_works_with_a_real_client():
     publisher = MqttPublisher(SETTINGS, commands=True)
     publisher.listen("rack1", lambda outlet, on: None)  # not connected: must not raise
+
+
+def test_diagnostics_that_disappear_are_cleared():
+    # The identity was read, but the thresholds page no longer is.
+    entities = found(IDENTITY, Features(credentials=True))
+    assert entities["homeassistant/sensor/Rack1/voltage_overload/config"] is None
+    assert entities["homeassistant/sensor/Rack1/mac/config"] is not None
