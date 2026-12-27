@@ -1,6 +1,7 @@
 """Poll one PDU: read it, remember the result, push it."""
 
 import logging
+import queue
 import threading
 import time
 from collections.abc import Callable
@@ -8,18 +9,21 @@ from dataclasses import dataclass, replace
 
 from ..client import PDU
 from ..errors import AuthenticationError, PDUError
-from ..models import Status
+from ..models import Outlet, Status
 from .config import OtlpSettings, Target
 from .detail import cause_chain, frames
 from .identity import Identity, read_identity, resource_attributes
 from .metrics import Point, build_points
-from .mqtt import MqttPublisher
+from .mqtt import Features, MqttPublisher
 from .otlp import PushError, encode, send
 
 log = logging.getLogger("intellinetpdu")
 
 PDU_TIMEOUT = 10.0
 IDENTITY_REFRESH = 3600.0
+OUTLET_REFRESH = 300.0
+COMMAND_EXPIRY = 30.0
+FALLBACK_DELAY = 5  # seconds, if the outlet's delay has not been read
 
 
 @dataclass(frozen=True)
@@ -44,6 +48,7 @@ class Poller:
         interval: float,
         clock: Callable[[], float] = time.monotonic,
         mqtt: MqttPublisher | None = None,
+        once: bool = False,
     ):
         self.name = target.name
         self.snapshot: Snapshot | None = None  # replaced whole, so safe to read from any thread
@@ -59,6 +64,13 @@ class Poller:
         self._identity_read: float | None = None
         self._last_success: float | None = None
         self._working: dict[str, bool] = {}
+        # None: leave the switches alone, because this run will not be there to serve them.
+        self._control = (None if once else True) if target.control else False
+        self._outlets: list[Outlet] = []
+        self._outlets_read: float | None = None
+        self._commands: queue.SimpleQueue[tuple[int, bool, float]] = queue.SimpleQueue()
+        self._wake = threading.Event()
+        self._read_backs: list[float] = []  # times on the poller's clock
 
     def _report(self, what: str, error: str | None, detail: str = "") -> None:
         """Warn when something starts failing and say when it recovers. Debug logs every failure."""
@@ -85,6 +97,65 @@ class Poller:
         self._identity_read = now
         self._report("reading identity", None)
 
+    def _refresh_outlets(self) -> None:
+        """Read outlet names and delays, which only Home Assistant uses."""
+        if self._mqtt is None or not self._target.has_credentials:
+            return
+        now = self._clock()
+        if self._outlets_read is not None and now - self._outlets_read < OUTLET_REFRESH:
+            return
+        try:
+            self._outlets = self._pdu.get_outlets()
+        except PDUError as error:
+            self._report("reading outlet settings", type(error).__name__, cause_chain(error))
+            return
+        self._outlets_read = now
+        self._report("reading outlet settings", None)
+
+    def command(self, outlet: int, on: bool) -> None:
+        """Ask for an outlet to be switched. Safe to call from any thread."""
+        self._commands.put((outlet, on, self._clock()))
+        self._wake.set()
+
+    def handle_commands(self, stop: threading.Event | None = None) -> None:
+        """Send the commands queued so far. Later arrivals wait, so polls are not starved."""
+        for _ in range(self._commands.qsize()):
+            if stop and stop.is_set():
+                return
+            self._switch(*self._commands.get())
+
+    def _switch(self, outlet: int, on: bool, received: float) -> None:
+        what = f"outlet {outlet} {'on' if on else 'off'}"
+        if self._clock() - received > COMMAND_EXPIRY:
+            log.warning("%s: %s: dropped, it waited too long", self.name, what)
+            return
+        # Never retried: after a failure the outlet's state is unknown until it is read.
+        try:
+            (self._pdu.turn_on if on else self._pdu.turn_off)(outlet)
+            log.info("%s: %s: accepted", self.name, what)
+        except PDUError as error:
+            log.warning("%s: %s failed: %s", self.name, what, type(error).__name__)
+            log.debug("%s: %s", self.name, cause_chain(error))
+        delay = FALLBACK_DELAY
+        if self._outlets:
+            settings = self._outlets[outlet - 1]
+            delay = settings.on_delay if on else settings.off_delay
+        now = self._clock()
+        self._read_backs += [now + 1, now + delay + 1]
+
+    def read_back_due(self) -> None:
+        """After a command: read the outlets again and tell Home Assistant."""
+        now = self._clock()
+        if not any(at <= now for at in self._read_backs):
+            return
+        self._read_backs = [at for at in self._read_backs if at > now]
+        try:
+            status = self._pdu.get_status()
+        except PDUError as error:  # the next regular poll reports it
+            log.debug("%s: read-back failed: %s", self.name, cause_chain(error))
+            return
+        self._publish_mqtt(status)
+
     def _authorization(self, status: Status | None, refused: bool) -> str | None:
         """What to report about the password: "ok", "failed", "none" or nothing."""
         if refused:
@@ -105,7 +176,12 @@ class Poller:
         if status is None:
             error = self._mqtt.publish_unavailable(self.name)
         else:
-            error = self._mqtt.publish_status(self.name, status, self._identity)
+            features = Features(
+                self._control,
+                self._target.has_credentials,
+                tuple(outlet.name for outlet in self._outlets),
+            )
+            error = self._mqtt.publish_status(self.name, status, self._identity, features)
         self._report("publishing to MQTT", error)
         return error
 
@@ -124,6 +200,7 @@ class Poller:
         if status is not None:
             self._last_success = time.time()
             self._refresh_identity()
+            self._refresh_outlets()
 
         resource = resource_attributes(self._target, self._identity, self._otlp)
         limits = self._identity.limits if self._identity else None
@@ -153,20 +230,29 @@ class Poller:
         self.snapshot = replace(self.snapshot, push_ok=push_error is None, push_error=push_error)
         return worked and push_error is None
 
+    def _guarded(self, what: str, work: Callable[[], object]) -> None:
+        try:
+            work()
+        except Exception as error:  # a bug must not silently end monitoring
+            log.error("%s: %s failed unexpectedly: %s", self.name, what, type(error).__name__)
+            log.debug("%s: %s\n%s", self.name, cause_chain(error), frames(error))
+
     def run(self, stop: threading.Event) -> None:
+        next_poll = time.monotonic()
         while not stop.is_set():
-            started = time.monotonic()
-            try:
-                self.poll_once()
-            except Exception as error:  # a bug must not silently end monitoring
-                log.error("%s: poll failed unexpectedly: %s", self.name, type(error).__name__)
-                log.debug("%s: %s\n%s", self.name, cause_chain(error), frames(error))
-            stop.wait(max(0.0, self._interval - (time.monotonic() - started)))
+            self._wake.clear()  # before draining, so a command arriving now is not missed
+            self._guarded("command", lambda: self.handle_commands(stop))
+            self._guarded("read-back", self.read_back_due)
+            if not stop.is_set() and time.monotonic() >= next_poll:
+                next_poll = time.monotonic() + self._interval
+                self._guarded("poll", self.poll_once)
+            # Short slices, so that stop and due read-backs are noticed.
+            self._wake.wait(max(0.0, min(0.2, next_poll - time.monotonic())))
 
     def stalled(self, now: float) -> bool:
         """True if no poll has finished for far longer than it should take."""
         finished = self.snapshot.finished if self.snapshot else self._created
-        allowed = 3 * self._interval + 4 * PDU_TIMEOUT
+        allowed = 3 * self._interval + 6 * PDU_TIMEOUT
         if self._otlp:
             allowed += self._otlp.timeout
         return now - finished > allowed

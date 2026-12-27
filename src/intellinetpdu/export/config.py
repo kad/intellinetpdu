@@ -16,7 +16,7 @@ log = logging.getLogger("intellinetpdu")
 SERVICE_NAME = "intellinetpdu"
 _NAME = re.compile(r"[A-Za-z0-9_.-]+")
 _TOKEN = re.compile(r"[\x21-\x7e]+")
-_PDU_KEYS = {"name", "url", "username", "password", "password_file", "host_id"}
+_PDU_KEYS = {"name", "url", "username", "password", "password_file", "host_id", "control"}
 INLINE_TOKEN_KEY = "_INTELLINETPDU_OTLP_TOKEN"  # set by the config file, not a public variable
 
 
@@ -36,6 +36,7 @@ class Target:
     username: str | None = None
     password: str | None = field(default=None, repr=False)
     host_id: str | None = None
+    control: bool = False  # may its outlets be switched over MQTT
 
     @property
     def has_credentials(self) -> bool:
@@ -99,7 +100,9 @@ def parse_pdus(tables: object, where: str, base: str) -> list[Target]:
     targets: list[Target] = []
     for number, table in enumerate(tables, start=1):
         here = f"{where}, pdu {number}"
-        if not isinstance(table, dict) or not all(isinstance(v, str) for v in table.values()):
+        if not isinstance(table, dict) or not all(
+            isinstance(v, str) for k, v in table.items() if k != "control"
+        ):
             raise ConfigError(f"{here}: every value must be a string")
         if unknown := set(table) - _PDU_KEYS:
             raise ConfigError(f"{here}: unknown keys {', '.join(sorted(unknown))}")
@@ -125,11 +128,24 @@ def parse_pdus(tables: object, where: str, base: str) -> list[Target]:
         if table.get("password") == "":
             raise ConfigError(f"{here}: password is empty")
 
+        control = table.get("control", False)
+        if not isinstance(control, bool):
+            raise ConfigError(f"{here}: control must be true or false")
+        if control and "username" not in table:
+            raise ConfigError(f"{here}: control needs username and a password")
+
         password = table.get("password")
         if "password_file" in table:
             password = _read_secret(os.path.join(base, table["password_file"]), "password file")
         targets.append(
-            Target(name, table["url"], table.get("username"), password, table.get("host_id"))
+            Target(
+                name,
+                table["url"],
+                table.get("username"),
+                password,
+                table.get("host_id"),
+                control,
+            )
         )
     return targets
 

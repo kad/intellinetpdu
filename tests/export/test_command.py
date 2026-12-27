@@ -181,13 +181,17 @@ class FakePublisher:
         self.started = self.closed = False
         self.refusal = None
         self.statuses = []
+        self.listening = []
         FakePublisher.instances.append(self)
 
     def start(self, wait=3.0):
         self.started = True
         return True
 
-    def publish_status(self, name, status, identity):
+    def listen(self, name, handler):
+        self.listening.append(name)
+
+    def publish_status(self, name, status, identity, features=None):
         self.statuses.append(name)
         return self.error
 
@@ -412,3 +416,28 @@ def test_mqtt_flag_drops_the_files_broker_credentials(fake_pdu, user_config, fak
     assert main(["export", "--once", "--mqtt", "mqtt://flag.lan"]) == 0
     settings = fake_mqtt.instances[0].settings
     assert (settings.host, settings.username, settings.password) == ("flag.lan", None, None)
+
+
+def control_table(fake_pdu, control="control = true\n"):
+    credentials = 'username = "admin"\npassword = "secret"\n'
+    return pdu_table(fake_pdu) + credentials + control + '[mqtt]\nurl = "mqtt://file.lan"\n'
+
+
+def test_control_pdu_listens_for_commands(fake_pdu, user_config, fake_mqtt, monkeypatch):
+    user_config(control_table(fake_pdu))
+    run_until_sigterm(["export"], monkeypatch)
+    assert fake_mqtt.instances[0].listening == ["lab"]
+
+
+@pytest.mark.parametrize(
+    ("argv", "control"), [(["export", "--once"], "control = true\n"), (["export"], "")]
+)
+def test_once_and_uncontrolled_do_not_listen(
+    fake_pdu, user_config, fake_mqtt, monkeypatch, argv, control
+):
+    user_config(control_table(fake_pdu, control))
+    if "--once" in argv:
+        main(argv)
+    else:
+        run_until_sigterm(argv, monkeypatch)
+    assert fake_mqtt.instances[0].listening == []

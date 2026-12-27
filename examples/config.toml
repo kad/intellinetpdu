@@ -12,6 +12,8 @@ url = "http://pdu2.example.com"
 # Optional, adds the PDU's MAC, model and firmware to the data.
 # username = "monitor"
 # password_file = "/run/secrets/rack2_password"
+# Let Home Assistant switch its outlets (needs the two lines above and [mqtt]).
+# control = true
 
 # Push to an OpenTelemetry collector (optional; /metrics is served either way).
 # [otlp]

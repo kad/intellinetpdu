@@ -1,7 +1,9 @@
 """Home Assistant MQTT messages and the publisher."""
 
+import dataclasses
 import json
 import re
+from types import SimpleNamespace
 
 import pytest
 from paho.mqtt.packettypes import PacketTypes
@@ -11,6 +13,7 @@ from intellinetpdu.export.config import ConfigError, MqttSettings
 from intellinetpdu.export.identity import Identity
 from intellinetpdu.export.mqtt import (
     OUTLETS,
+    Features,
     MqttPublisher,
     availability_topic,
     bridge_topic,
@@ -19,7 +22,7 @@ from intellinetpdu.export.mqtt import (
     state_message,
     state_topic,
 )
-from intellinetpdu.models import Status
+from intellinetpdu.models import Status, Thresholds
 
 SETTINGS = MqttSettings("broker", 1883, False, None, None, "homeassistant", "intellinetpdu")
 STATUS = Status(
@@ -38,7 +41,7 @@ def configs(identity=None):
     return {
         topic: json.loads(payload)
         for topic, payload, retain in discovery_messages(SETTINGS, "rack1", identity)
-        if retain
+        if retain and payload
     }
 
 
@@ -126,6 +129,7 @@ def test_missing_values_are_null_in_state_and_plain_in_template(key):
 def test_discovery_topics_and_ids_are_safe_for_home_assistant(name):
     pattern = re.compile(r"homeassistant/(\w+)/([a-zA-Z0-9_-]+)/([a-zA-Z0-9_-]+)/config")
     messages = discovery_messages(SETTINGS, name, None)
+    messages = [message for message in messages if message[1]]
     assert len(messages) == 12
     for topic, payload, _ in messages:
         assert pattern.fullmatch(topic), topic
@@ -167,6 +171,14 @@ class FakeClient:
         self.fail_with = None
         self.on_connect = None
         self.on_disconnect = None
+        self.on_message = None
+        self.subscribed = []
+
+    def subscribe(self, topic, qos=0):
+        self.subscribed.append(topic)
+
+    def deliver(self, topic, payload, retain=False):
+        self.on_message(self, None, SimpleNamespace(topic=topic, payload=payload, retain=retain))
 
     def username_pw_set(self, username, password):
         self.calls.append(("username_pw_set", username, password))
@@ -247,7 +259,7 @@ def test_publish_status_sends_availability_discovery_state_once():
     sent = topics(client)
     assert sent[0] == "intellinetpdu/rack1/availability"
     assert sent[-1] == "intellinetpdu/rack1/state"
-    assert sum(t.endswith("/config") for t in sent) == 12
+    assert sum(t.endswith("/config") for t, p, _ in client.published if p) == 12
     client.published.clear()
     assert publisher.publish_status("rack1", STATUS, None) is None
     assert topics(client) == ["intellinetpdu/rack1/state"]
@@ -259,11 +271,11 @@ def test_discovery_repeated_after_identity_change_and_reconnect():
     publisher.publish_status("rack1", STATUS, None)
     client.published.clear()
     publisher.publish_status("rack1", STATUS, IDENTITY)
-    assert sum(t.endswith("/config") for t in topics(client)) == 12
+    assert sum(t.endswith("/config") for t, p, _ in client.published if p) == 12
     client.published.clear()
     client.connect()
     publisher.publish_status("rack1", STATUS, IDENTITY)
-    assert sum(t.endswith("/config") for t in topics(client)) == 12
+    assert sum(t.endswith("/config") for t, p, _ in client.published if p) == 12
 
 
 def test_not_connected_returns_error_without_raising():
@@ -395,3 +407,131 @@ def test_close_keeps_waiting_after_one_message_failed():
     client.infos[1].wait_error = RuntimeError("Message publish failed")
     publisher.close()
     assert all(info.waited for info in client.infos)
+
+
+LIMITS = Thresholds(14, 16, 250, 300, 5, 40, 80)
+NAMES = ("NAS", "", "c", "d", "e", "f", "g", "h")
+
+
+def found(identity=None, features=Features()):  # noqa: B008 - frozen, so safe to share
+    return {
+        topic: json.loads(payload) if payload else None
+        for topic, payload, _ in discovery_messages(SETTINGS, "Rack1", identity, features)
+    }
+
+
+def test_outlet_names_and_stable_ids():
+    entities = found(features=Features(True, True, NAMES))
+    for component in ("binary_sensor", "switch"):
+        first = entities[f"homeassistant/{component}/Rack1/outlet_1/config"]
+        assert first["name"] == "NAS"
+        assert first["default_entity_id"] == f"{component}.rack1_outlet_1"
+        assert entities[f"homeassistant/{component}/Rack1/outlet_2/config"]["name"] == "Outlet 2"
+    switch = entities["homeassistant/switch/Rack1/outlet_1/config"]
+    assert switch["command_topic"] == "intellinetpdu/Rack1/outlet/1/set"
+    assert (switch["optimistic"], switch["retain"]) == (False, False)
+    assert (switch["state_on"], switch["state_off"]) == ("ON", "OFF")
+
+
+@pytest.mark.parametrize(("control", "expected"), [(False, [None] * 8), (None, [])])
+def test_switches_cleared_or_left_alone(control, expected):
+    entities = found(features=Features(control=control))
+    assert [v for t, v in entities.items() if "/switch/" in t] == expected
+    assert sum("/binary_sensor/" in t for t in entities) == 8
+
+
+def test_diagnostics():
+    identity = dataclasses.replace(IDENTITY, limits=LIMITS)
+    entities = found(identity, Features(credentials=True))
+    mac = entities["homeassistant/sensor/Rack1/mac/config"]
+    assert mac["entity_category"] == "diagnostic" and "state_class" not in mac
+    overload = entities["homeassistant/sensor/Rack1/voltage_overload/config"]
+    assert overload["unit_of_measurement"] == "V"
+    state = json.loads(state_message(SETTINGS, "Rack1", STATUS, identity)[1])
+    assert (state["mac"], state["firmware"], state["voltage_overload"]) == (
+        identity.mac,
+        "1.0",
+        300,
+    )
+
+
+def test_diagnostics_cleared_only_without_credentials():
+    topic = "homeassistant/sensor/Rack1/mac/config"
+    assert found()[topic] is None
+    assert topic not in found(features=Features(credentials=True))
+
+
+def test_rename_republishes_discovery():
+    publisher, client = make_publisher()
+    publisher.start()
+    publisher.publish_status("rack1", STATUS, None, Features(names=("a",) * 8))
+    client.published.clear()
+    publisher.publish_status("rack1", STATUS, None, Features(names=("b",) * 8))
+    assert any(t.endswith("/config") for t in topics(client))
+
+
+def listening():
+    publisher, client = make_publisher()
+    publisher.start()
+    got = []
+    publisher.listen("rack1", lambda outlet, on: got.append((outlet, on)))
+    return client, got
+
+
+def test_subscribes_now_and_after_reconnect():
+    client, _ = listening()
+    assert client.subscribed == ["intellinetpdu/rack1/outlet/+/set"]
+    client.connect()
+    assert client.subscribed == ["intellinetpdu/rack1/outlet/+/set"] * 2
+
+
+def test_commands_reach_the_handler():
+    client, got = listening()
+    client.deliver("intellinetpdu/rack1/outlet/3/set", b"ON")
+    client.deliver("intellinetpdu/rack1/outlet/8/set", b"OFF")
+    assert got == [(3, True), (8, False)]
+
+
+@pytest.mark.parametrize(
+    ("topic", "payload", "retain"),
+    [
+        ("intellinetpdu/rack1/outlet/3/set", b"ON", True),
+        ("intellinetpdu/rack1/outlet/3/set", b"on", False),
+        ("intellinetpdu/rack1/outlet/3/set", b"", False),
+        ("intellinetpdu/rack1/outlet/9/set", b"ON", False),
+        ("intellinetpdu/rack1/outlet/03/set", b"ON", False),
+        ("intellinetpdu/rack2/outlet/3/set", b"ON", False),
+        ("other/rack1/outlet/3/set", b"ON", False),
+    ],
+)
+def test_ignored_commands(topic, payload, retain):
+    client, got = listening()
+    client.deliver(topic, payload, retain)
+    assert got == []
+
+
+def test_a_failing_handler_does_not_break_the_connection(caplog):
+    publisher, client = make_publisher()
+    publisher.start()
+
+    def broken(outlet, on):
+        raise RuntimeError(PASSWORD)
+
+    publisher.listen("rack1", broken)
+    client.deliver("intellinetpdu/rack1/outlet/1/set", b"ON")
+    assert "RuntimeError" in caplog.text and PASSWORD not in caplog.text
+
+
+def test_listening_while_the_connection_completes_still_subscribes():
+    publisher, client = make_publisher(connects=False)
+    publisher.start(wait=0)
+    send = client.publish
+
+    def publish(topic, payload, qos=0, retain=False):
+        # "online" goes out after the subscriptions and before the publisher counts as connected.
+        publisher.listen("rack1", lambda outlet, on: None)
+        return send(topic, payload, qos, retain)
+
+    client.publish = publish
+    client.connect()
+    assert "intellinetpdu/rack1/outlet/+/set" in client.subscribed

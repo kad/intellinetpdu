@@ -7,6 +7,7 @@ import secrets
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import asdict, dataclass
 
 import paho.mqtt.client as paho
 
@@ -25,6 +26,27 @@ SENSORS = (
     ("temperature", "Temperature", "temperature", "°C"),
     ("humidity", "Humidity", "humidity", "%"),
 )
+# State key, entity name, unit. The limit keys are the Thresholds field names.
+DIAGNOSTICS = (
+    ("mac", "MAC address", None),
+    ("firmware", "Firmware", None),
+    ("current_warning", "Current warning limit", "A"),
+    ("current_overload", "Current overload limit", "A"),
+    ("voltage_warning", "Voltage warning limit", "V"),
+    ("voltage_overload", "Voltage overload limit", "V"),
+    ("temperature_low", "Temperature low limit", "°C"),
+    ("temperature_high", "Temperature high limit", "°C"),
+    ("humidity_warning", "Humidity warning limit", "%"),
+)
+
+
+@dataclass(frozen=True)
+class Features:
+    """What one PDU offers beyond its readings."""
+
+    control: bool | None = False  # True: switches. False: clear them. None: leave them alone
+    credentials: bool = False  # False: clear the diagnostic entities
+    names: tuple[str, ...] = ()  # 8 outlet names, or empty if not read
 
 
 def bridge_topic(settings: MqttSettings) -> str:
@@ -43,12 +65,29 @@ def _json(value: object) -> str:
     return json.dumps(value, separators=(",", ":"), sort_keys=True)
 
 
-def state_message(settings: MqttSettings, name: str, status: Status) -> Message:
+def command_topic(settings: MqttSettings, name: str, outlet: int | str) -> str:
+    return f"{settings.topic_prefix}/{name}/outlet/{outlet}/set"
+
+
+def _diagnostic_values(identity: Identity | None) -> dict[str, object]:
+    """The diagnostic readings that are known."""
+    if identity is None:
+        return {}
+    values: dict[str, object] = {"mac": identity.mac, "firmware": identity.firmware}
+    if identity.limits:
+        values |= asdict(identity.limits)
+    return {key: value for key, value in values.items() if value not in (None, "")}
+
+
+def state_message(
+    settings: MqttSettings, name: str, status: Status, identity: Identity | None = None
+) -> Message:
     state: dict[str, object] = {
         "current": status.current,
         "temperature": status.temperature,
         "humidity": status.humidity,
         "alarm": status.alarm,
+        **_diagnostic_values(identity),
     }
     for number in OUTLETS:
         state[f"outlet_{number}"] = "ON" if status.outlets.get(number) else "OFF"
@@ -92,7 +131,7 @@ def check_unique_node_ids(names: list[str]) -> None:
 
 
 def discovery_messages(
-    settings: MqttSettings, name: str, identity: Identity | None
+    settings: MqttSettings, name: str, identity: Identity | None, features: Features = Features()
 ) -> list[Message]:
     """Retained config messages that make Home Assistant create this PDU's entities."""
     common = {
@@ -119,18 +158,53 @@ def discovery_messages(
         for key, title, device_class, unit in SENSORS
     ]
     entities.append(("sensor", "alarm", {"name": "Alarm", "value_template": _template("alarm")}))
+    node = _node_id(name)
+    cleared: list[tuple[str, str]] = []  # (component, key) of entities to remove
     for number in OUTLETS:
+        key = f"outlet_{number}"
         outlet = {
-            "name": f"Outlet {number}",
+            "name": (features.names[number - 1] if features.names else "") or f"Outlet {number}",
             "payload_on": "ON",
             "payload_off": "OFF",
-            "value_template": _template(f"outlet_{number}"),
+            "value_template": _template(key),
         }
-        entities.append(("binary_sensor", f"outlet_{number}", outlet))
-    node = _node_id(name)
-    return [
+        entity_id = f"{node.lower()}_{key}"
+        entities.append(
+            ("binary_sensor", key, outlet | {"default_entity_id": f"binary_sensor.{entity_id}"})
+        )
+        if features.control:
+            switch = outlet | {
+                "default_entity_id": f"switch.{entity_id}",
+                "command_topic": command_topic(settings, name, number),
+                "state_on": "ON",
+                "state_off": "OFF",
+                "optimistic": False,
+                "retain": False,
+            }
+            entities.append(("switch", key, switch))
+        elif features.control is False:
+            cleared.append(("switch", key))
+    values = _diagnostic_values(identity)
+    for key, title, unit in DIAGNOSTICS:
+        if not features.credentials:
+            cleared.append(("sensor", key))
+        elif key in values:
+            sensor = {
+                "name": title,
+                "entity_category": "diagnostic",
+                "value_template": _template(key),
+            }
+            if unit:
+                sensor["unit_of_measurement"] = unit
+            entities.append(("sensor", key, sensor))
+
+    def config_topic(component: str, key: str) -> str:
+        return f"{settings.discovery_prefix}/{component}/{node}/{key}/config"
+
+    # An empty retained message removes an entity announced earlier.
+    return [(config_topic(*entity), "", True) for entity in cleared] + [
         (
-            f"{settings.discovery_prefix}/{component}/{node}/{key}/config",
+            config_topic(component, key),
             _json({"unique_id": f"intellinetpdu_{node}_{key}", **entity, **common}),
             True,
         )
@@ -155,8 +229,9 @@ class MqttPublisher:
         self._lock = threading.Lock()
         self._connected = threading.Event()
         self._refused: str | None = None
-        self._discovered: dict[str, Identity | None] = {}
+        self._discovered: dict[str, tuple[Identity | None, Features]] = {}
         self._availability: dict[str, str] = {}  # last value sent per PDU
+        self._handlers: dict[str, Callable[[int, bool], None]] = {}  # per PDU, under _lock
         self._pending: list = []  # messages the broker has not acknowledged yet, under _lock
 
     def start(self, wait: float = 3.0) -> bool:
@@ -169,6 +244,7 @@ class MqttPublisher:
         client.will_set(bridge_topic(settings), "offline", qos=1, retain=True)
         client.on_connect = self._on_connect
         client.on_disconnect = self._on_disconnect
+        client.on_message = self._on_message
         client.connect_async(settings.host, settings.port)
         client.loop_start()
         return self._connected.wait(wait)
@@ -182,11 +258,44 @@ class MqttPublisher:
         with self._lock:
             self._discovered.clear()  # a restarted broker may have lost the retained messages
             self._availability.clear()
+            names = list(self._handlers)
+        for name in names:  # subscriptions do not survive a reconnect
+            self._subscribe(name)
         self._send((bridge_topic(self._settings), "online", True))
         self._connected.set()
 
     def _on_disconnect(self, client, userdata, flags, reason_code, properties=None) -> None:
         self._connected.clear()
+
+    def _subscribe(self, name: str) -> None:
+        self._client.subscribe(command_topic(self._settings, name, "+"), qos=1)
+
+    def listen(self, name: str, handler: Callable[[int, bool], None]) -> None:
+        """Call handler(outlet, on) for each command for this PDU, on the network thread."""
+        with self._lock:
+            self._handlers[name] = handler
+        # Always, even if not connected yet: the connection may be completing right now, after
+        # _on_connect read the handlers. Without a connection paho just declines.
+        self._subscribe(name)
+
+    def _on_message(self, client, userdata, message) -> None:
+        with self._lock:
+            handlers = dict(self._handlers)
+        for name, handler in handlers.items():
+            for outlet in OUTLETS:
+                if message.topic != command_topic(self._settings, name, outlet):
+                    continue
+                if message.retain:  # sent at some earlier time: nobody is asking for it now
+                    log.warning("%s: ignored a retained command for outlet %d", name, outlet)
+                elif message.payload not in (b"ON", b"OFF"):
+                    log.warning("%s: ignored a command that is not ON or OFF", name)
+                else:
+                    try:
+                        handler(outlet, message.payload == b"ON")
+                    except Exception as error:  # an error here would stop the network thread
+                        log.warning("%s: command failed: %s", name, type(error).__name__)
+                return
+        log.warning("ignored a command for an unknown PDU or outlet")
 
     def _send(self, message: Message) -> bool:
         topic, payload, retain = message
@@ -229,14 +338,20 @@ class MqttPublisher:
             self._discovered.pop(name, None)
             self._availability.pop(name, None)
 
-    def publish_status(self, name: str, status: Status, identity: Identity | None) -> str | None:
+    def publish_status(
+        self,
+        name: str,
+        status: Status,
+        identity: Identity | None,
+        features: Features = Features(),
+    ) -> str | None:
         """Publish one good reading. None on success, else a short error."""
         with self._lock:
             messages = self._availability_changes(name, "online")
-            if name not in self._discovered or self._discovered[name] != identity:
-                messages += discovery_messages(self._settings, name, identity)
-                self._discovered[name] = identity
-        messages.append(state_message(self._settings, name, status))
+            if self._discovered.get(name) != (identity, features):
+                messages += discovery_messages(self._settings, name, identity, features)
+                self._discovered[name] = (identity, features)
+        messages.append(state_message(self._settings, name, status, identity))
         error = self._send_all(messages)
         if error:
             self._forget(name)
