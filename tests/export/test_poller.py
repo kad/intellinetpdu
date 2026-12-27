@@ -450,3 +450,9 @@ def test_burst_is_sent_in_order_while_polling_continues(fake_pdu):
         thread.join(timeout=5)
     assert [r.split("?outlet")[1][0] for r in switches(fake_pdu)] == list("01234567")
     assert not thread.is_alive()
+
+
+def test_outlet_names_reuse_the_status_just_read(fake_pdu):
+    poller, _, _ = controlled(fake_pdu)
+    poller.poll_once()
+    assert fake_pdu.requests.count("/status.xml") == 1

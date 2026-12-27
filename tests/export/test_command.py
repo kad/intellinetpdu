@@ -175,8 +175,9 @@ def test_once_accepts_the_limit(fake_pdu, fake_collector, tmp_path):
 class FakePublisher:
     instances: ClassVar[list] = []
 
-    def __init__(self, settings, error=None):
+    def __init__(self, settings, error=None, commands=False):
         self.settings = settings
+        self.commands = commands
         self.error = error
         self.started = self.closed = False
         self.refusal = None
@@ -232,7 +233,7 @@ def test_nothing_to_do_mentions_mqtt(monkeypatch, capsys):
 def test_once_fails_when_mqtt_publish_fails_and_still_closes(monkeypatch, fake_mqtt):
     monkeypatch.setattr(
         "intellinetpdu.export.command.MqttPublisher",
-        lambda settings: FakePublisher(settings, error="not connected"),
+        lambda settings, **kwargs: FakePublisher(settings, error="not connected"),
     )
     assert main(["export", "--once", "--mqtt", "mqtt://broker.lan"]) == 1
     assert FakePublisher.instances[-1].closed is True
@@ -427,6 +428,7 @@ def test_control_pdu_listens_for_commands(fake_pdu, user_config, fake_mqtt, monk
     user_config(control_table(fake_pdu))
     run_until_sigterm(["export"], monkeypatch)
     assert fake_mqtt.instances[0].listening == ["lab"]
+    assert fake_mqtt.instances[0].commands is True
 
 
 @pytest.mark.parametrize(
@@ -441,3 +443,4 @@ def test_once_and_uncontrolled_do_not_listen(
     else:
         run_until_sigterm(argv, monkeypatch)
     assert fake_mqtt.instances[0].listening == []
+    assert fake_mqtt.instances[0].commands is False

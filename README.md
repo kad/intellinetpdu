@@ -336,6 +336,9 @@ after its on or off delay.
 there. The exporter ignores retained commands, drops a command it could not send within
 30 seconds, and never retries one. `--once` does not listen for commands.
 
+With `control = true` anywhere, the exporter connects with MQTT 5 (Mosquitto 1.6 or later),
+which it needs to tell retained commands apart. A broker without MQTT 5 cannot be used then.
+
 Switching has only been tested against a fake PDU. Try an outlet with nothing important
 plugged in first.
 

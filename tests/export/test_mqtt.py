@@ -5,6 +5,7 @@ import json
 import re
 from types import SimpleNamespace
 
+import paho.mqtt.client as paho
 import pytest
 from paho.mqtt.packettypes import PacketTypes
 from paho.mqtt.reasoncodes import ReasonCode
@@ -18,6 +19,7 @@ from intellinetpdu.export.mqtt import (
     availability_topic,
     bridge_topic,
     check_unique_node_ids,
+    default_factory,
     discovery_messages,
     state_message,
     state_topic,
@@ -174,8 +176,9 @@ class FakeClient:
         self.on_message = None
         self.subscribed = []
 
-    def subscribe(self, topic, qos=0):
+    def subscribe(self, topic, qos=0, options=None):
         self.subscribed.append(topic)
+        self.subscribe_options = options
 
     def deliver(self, topic, payload, retain=False):
         self.on_message(self, None, SimpleNamespace(topic=topic, payload=payload, retain=retain))
@@ -535,3 +538,20 @@ def test_listening_while_the_connection_completes_still_subscribes():
     client.publish = publish
     client.connect()
     assert "intellinetpdu/rack1/outlet/+/set" in client.subscribed
+
+
+def test_commands_ask_the_broker_to_keep_the_retain_flag():
+    # Without this a broker clears the flag on a retained publish to an existing subscription.
+    client, _ = listening()
+    assert client.subscribe_options.retainAsPublished is True
+    assert client.subscribe_options.QoS == 1
+
+
+@pytest.mark.parametrize(("commands", "protocol"), [(False, paho.MQTTv311), (True, paho.MQTTv5)])
+def test_mqtt_5_is_used_only_to_receive_commands(commands, protocol):
+    assert default_factory(commands).protocol == protocol
+
+
+def test_listening_works_with_a_real_client():
+    publisher = MqttPublisher(SETTINGS, commands=True)
+    publisher.listen("rack1", lambda outlet, on: None)  # not connected: must not raise

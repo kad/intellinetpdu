@@ -97,7 +97,7 @@ class Poller:
         self._identity_read = now
         self._report("reading identity", None)
 
-    def _refresh_outlets(self) -> None:
+    def _refresh_outlets(self, status: Status) -> None:
         """Read outlet names and delays, which only Home Assistant uses."""
         if self._mqtt is None or not self._target.has_credentials:
             return
@@ -105,7 +105,7 @@ class Poller:
         if self._outlets_read is not None and now - self._outlets_read < OUTLET_REFRESH:
             return
         try:
-            self._outlets = self._pdu.get_outlets()
+            self._outlets = self._pdu.get_outlets(status)
         except PDUError as error:
             self._report("reading outlet settings", type(error).__name__, cause_chain(error))
             return
@@ -200,7 +200,7 @@ class Poller:
         if status is not None:
             self._last_success = time.time()
             self._refresh_identity()
-            self._refresh_outlets()
+            self._refresh_outlets(status)
 
         resource = resource_attributes(self._target, self._identity, self._otlp)
         limits = self._identity.limits if self._identity else None

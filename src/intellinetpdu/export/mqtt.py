@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 
 import paho.mqtt.client as paho
+from paho.mqtt.subscribeoptions import SubscribeOptions
 
 from ..models import Status
 from .config import ConfigError, MqttSettings
@@ -212,9 +213,12 @@ def discovery_messages(
     ]
 
 
-def default_factory() -> paho.Client:
+def default_factory(commands: bool = False) -> paho.Client:
+    # Receiving commands needs MQTT 5, see _subscribe. Publishing alone works with older brokers.
     return paho.Client(
-        paho.CallbackAPIVersion.VERSION2, client_id=f"intellinetpdu-{secrets.token_hex(4)}"
+        paho.CallbackAPIVersion.VERSION2,
+        client_id=f"intellinetpdu-{secrets.token_hex(4)}",
+        protocol=paho.MQTTv5 if commands else paho.MQTTv311,
     )
 
 
@@ -222,10 +226,14 @@ class MqttPublisher:
     """One broker connection shared by all PDUs. Never raises on a broker problem."""
 
     def __init__(
-        self, settings: MqttSettings, client_factory: Callable[[], paho.Client] = default_factory
+        self,
+        settings: MqttSettings,
+        client_factory: Callable[[], paho.Client] | None = None,
+        commands: bool = False,
     ):
+        """`commands` must be True to use listen()."""
         self._settings = settings
-        self._client = client_factory()
+        self._client = client_factory() if client_factory else default_factory(commands)
         self._lock = threading.Lock()
         self._connected = threading.Event()
         self._refused: str | None = None
@@ -268,7 +276,10 @@ class MqttPublisher:
         self._connected.clear()
 
     def _subscribe(self, name: str) -> None:
-        self._client.subscribe(command_topic(self._settings, name, "+"), qos=1)
+        # "Retain as published" is what lets _on_message recognise every retained command:
+        # otherwise the broker clears the flag when it forwards one to an existing subscription.
+        options = SubscribeOptions(qos=1, retainAsPublished=True)
+        self._client.subscribe(command_topic(self._settings, name, "+"), options=options)
 
     def listen(self, name: str, handler: Callable[[int, bool], None]) -> None:
         """Call handler(outlet, on) for each command for this PDU, on the network thread."""
